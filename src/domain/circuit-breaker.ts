@@ -13,6 +13,10 @@
 // The state lives in a shared store (Redis), so every worker obeys the same breaker
 // and the API can show it in /health.
 
+import { describeError } from "../lib/errors.js";
+import { logger } from "../lib/logger.js";
+import { withTimeout } from "../lib/timeout.js";
+
 export type BreakerStateName = "closed" | "open" | "half_open";
 
 export type BreakerState = {
@@ -42,11 +46,18 @@ export type BreakerOptions = {
   openMs: number;
   /** How long the test-call slot is held if its caller dies. Longer than one send. */
   probeTtlMs: number;
+  /** Longest wait for the shared store (Redis). Slower than this counts as unavailable. */
+  storeTimeoutMs: number;
+  /** While the store is unavailable, how long a delivery waits before asking again. */
+  unavailableRetryMs: number;
 };
+
+/** "unavailable": the breaker's state could not be read (Redis down), so we do not call. */
+export type GateState = BreakerStateName | "unavailable";
 
 export type Gate =
   | { allowed: true; probe: boolean }
-  | { allowed: false; retryAt: Date; state: BreakerStateName };
+  | { allowed: false; retryAt: Date; state: GateState };
 
 export class CircuitBreaker {
   constructor(
@@ -56,8 +67,55 @@ export class CircuitBreaker {
     private readonly now: () => number = Date.now,
   ) {}
 
-  /** Ask before every provider call. When not allowed, do NOT call; try again at retryAt. */
+  /**
+   * Ask before every provider call. When not allowed, do NOT call; try again at retryAt.
+   * Fails CLOSED: if the shared state cannot be read in time (Redis down), the answer is
+   * "not allowed". We would rather delay a message than call a provider blind, since
+   * every worker calling at once is exactly the flood the breaker exists to stop.
+   */
   async acquire(): Promise<Gate> {
+    try {
+      return await withTimeout(this.decide(), this.options.storeTimeoutMs, "Circuit breaker store");
+    } catch (error) {
+      logger.warn("Circuit breaker state unavailable, not calling the provider", {
+        provider: this.provider,
+        ...describeError(error),
+      });
+      return { allowed: false, retryAt: new Date(this.now() + this.options.unavailableRetryMs), state: "unavailable" };
+    }
+  }
+
+  /** Call after a successful send. Never throws: the send already happened. */
+  async recordSuccess(gate: Gate): Promise<GateState> {
+    return this.safely(async () => {
+      const current = await this.store.get(this.provider);
+      if (current.state !== "closed" || current.failures > 0) await this.store.set(this.provider, CLOSED);
+      if (gate.allowed && gate.probe) await this.store.releaseProbe(this.provider);
+      return "closed";
+    });
+  }
+
+  /** Call after a failed send. Never throws: the retry decision must still be made. */
+  async recordFailure(gate: Gate): Promise<GateState> {
+    return this.safely(async () => {
+      const current = await this.store.get(this.provider);
+      // A failed test call (or any failure while half-open) re-opens straight away.
+      if ((gate.allowed && gate.probe) || current.state === "half_open") {
+        await this.open();
+        return "open";
+      }
+      // A call allowed just before another worker opened the breaker: leave it open.
+      if (current.state === "open") return "open";
+      const failures = await this.store.addFailure(this.provider);
+      if (failures >= this.options.failureThreshold) {
+        await this.open();
+        return "open";
+      }
+      return "closed";
+    });
+  }
+
+  private async decide(): Promise<Gate> {
     const current = await this.store.get(this.provider);
     const now = this.now();
     if (current.state === "closed") return { allowed: true, probe: false };
@@ -73,28 +131,15 @@ export class CircuitBreaker {
     return { allowed: false, retryAt: new Date(now + this.options.probeTtlMs), state: "half_open" };
   }
 
-  async recordSuccess(gate: Gate): Promise<BreakerStateName> {
-    const current = await this.store.get(this.provider);
-    if (current.state !== "closed" || current.failures > 0) await this.store.set(this.provider, CLOSED);
-    if (gate.allowed && gate.probe) await this.store.releaseProbe(this.provider);
-    return "closed";
-  }
-
-  async recordFailure(gate: Gate): Promise<BreakerStateName> {
-    const current = await this.store.get(this.provider);
-    // A failed test call (or any failure while half-open) re-opens straight away.
-    if ((gate.allowed && gate.probe) || current.state === "half_open") {
-      await this.open();
-      return "open";
+  // Recording a result must never crash the worker or hang it while Redis is down.
+  // If it cannot be recorded, the breaker simply misses one data point.
+  private async safely(work: () => Promise<GateState>): Promise<GateState> {
+    try {
+      return await withTimeout(work(), this.options.storeTimeoutMs, "Circuit breaker store");
+    } catch (error) {
+      logger.warn("Circuit breaker result not recorded (store unavailable)", { provider: this.provider, ...describeError(error) });
+      return "unavailable";
     }
-    // A call allowed just before another worker opened the breaker: leave it open.
-    if (current.state === "open") return "open";
-    const failures = await this.store.addFailure(this.provider);
-    if (failures >= this.options.failureThreshold) {
-      await this.open();
-      return "open";
-    }
-    return "closed";
   }
 
   private async open(): Promise<void> {
