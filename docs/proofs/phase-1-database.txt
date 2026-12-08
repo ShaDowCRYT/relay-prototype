@@ -1,0 +1,56 @@
+Phase 1 database proof - 2026-12-08T16:40Z
+Run against local Postgres (docker compose, port 5441).
+
+=== Applied migrations
+               name               
+----------------------------------
+ 0001_create_clients.sql
+ 0002_create_user_preferences.sql
+ 0003_create_notifications.sql
+ 0004_create_outbox.sql
+ 0005_create_deliveries.sql
+ 0006_create_dead_letters.sql
+ 0007_create_provider_calls.sql
+(7 rows)
+
+=== Indexes (non primary key)
+   tablename    |              indexname               
+----------------+--------------------------------------
+ clients        | clients_api_key_hash_key
+ dead_letters   | dead_letters_created_at_idx
+ dead_letters   | dead_letters_delivery_id_idx
+ deliveries     | deliveries_notification_channel_key
+ deliveries     | deliveries_pending_updated_at_idx
+ notifications  | notifications_client_idempotency_key
+ outbox         | outbox_notification_id_key
+ outbox         | outbox_pending_created_at_idx
+ provider_calls | provider_calls_delivery_id_idx
+(9 rows)
+
+=== Seed counts
+ clients | users | all_off | push_only | email_only | with_quiet_hours 
+---------+-------+---------+-----------+------------+------------------
+       1 |  1000 |      20 |       100 |        100 |              100
+(1 row)
+
+=== Duplicate idempotency key (expect 23505)
+BEGIN
+INSERT 0 1
+ERROR:  23505: duplicate key value violates unique constraint "notifications_client_idempotency_key"
+DETAIL:  Key (client_id, idempotency_key)=(00000000-0000-4000-8000-000000000001, proof-key) already exists.
+SCHEMA NAME:  public
+TABLE NAME:  notifications
+CONSTRAINT NAME:  notifications_client_idempotency_key
+LOCATION:  _bt_check_unique, nbtinsert.c:666
+ROLLBACK
+=== Duplicate delivery per notification+channel (expect 23505)
+BEGIN
+INSERT 0 1
+INSERT 0 1
+ERROR:  23505: duplicate key value violates unique constraint "deliveries_notification_channel_key"
+DETAIL:  Key (notification_id, channel)=(11111111-1111-4111-8111-111111111111, push) already exists.
+SCHEMA NAME:  public
+TABLE NAME:  deliveries
+CONSTRAINT NAME:  deliveries_notification_channel_key
+LOCATION:  _bt_check_unique, nbtinsert.c:666
+ROLLBACK
