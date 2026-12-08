@@ -27,7 +27,7 @@ describe("migration files", () => {
 
   it("are all validly named and numbered without gaps", () => {
     const ordered = pendingMigrations(files, new Set());
-    expect(ordered).toHaveLength(7);
+    expect(ordered).toHaveLength(9);
     ordered.forEach((file, i) => expect(file.startsWith(String(i + 1).padStart(4, "0"))).toBe(true));
   });
 

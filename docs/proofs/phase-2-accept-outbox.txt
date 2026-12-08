@@ -1,0 +1,62 @@
+Phase 2 proof: accept + outbox, against the real API, Postgres (5441) and Redis (6391)
+Date: 2026-12-08T17:35Z. Code includes migration 0008 (retry schedule). Started from npm run dev:reset.
+Script: scripts/proof-accept-outbox.ts
+
+### Part 1 - accept checks and 500 bulk requests, outbox relay NOT running
+== Accept checks, run p2a-183427
+PASS  first request returns 202  (status 202)
+PASS  repeat with same key returns the same id
+PASS  repeat is marked Idempotent-Replayed
+PASS  20 racing requests with one key all get 202
+PASS  20 racing requests with one key get ONE id  (distinct ids 1)
+PASS  same key with a different body returns 422  (status 422)
+PASS  wrong API key returns 401
+PASS  missing Idempotency-Key returns 400
+PASS  database: key "same" has 1 notification and 1 outbox row  (notifications 1, outbox 1)
+PASS  database: key "race" has 1 notification and 1 outbox row  (notifications 1, outbox 1)
+RESULT: PASS
+== Bulk accept, run p2a-183427, 500 notifications
+PASS  all 500 requests returned 202  ({"202":500})
+counts: notifications 502, outbox 502, outbox pending 502, published 0
+PASS  every notification has exactly one outbox row
+RESULT: PASS
+
+### Part 2 - start the outbox relay, check everything was published
+== Relay check, run p2a-183427
+counts: notifications 502, outbox 502, outbox pending 0, published 502
+PASS  every notification has exactly one outbox row
+PASS  no outbox row left pending
+PASS  every notification moved to status queued  (queued 502)
+PASS  every notification has exactly one job in the queue (jobId = notification id)  (jobs 502 of 502)
+RESULT: PASS
+
+### Part 3 - crash test: relay stopped, accept 3,000 notifications
+== Bulk accept, run p2c-183451, 3000 notifications
+PASS  all 3000 requests returned 202  ({"202":3000})
+counts: notifications 3000, outbox 3000, outbox pending 3000, published 0
+PASS  every notification has exactly one outbox row
+RESULT: PASS
+
+### Part 4 - relay started (batch 25) and force-killed mid-run (taskkill /F, like a power cut)
+Batches finished before the kill: 25
+counts: notifications 3000, outbox 3000, outbox pending 2375, published 625
+PASS  every notification has exactly one outbox row
+RESULT: PASS
+
+### Part 5 - relay restarted: it picked up the pending rows on its own
+Rows published by the restarted relay: 2375
+== Relay check, run p2c-183451
+counts: notifications 3000, outbox 3000, outbox pending 0, published 3000
+PASS  every notification has exactly one outbox row
+PASS  no outbox row left pending
+PASS  every notification moved to status queued  (queued 3000)
+PASS  every notification has exactly one job in the queue (jobId = notification id)  (jobs 3000 of 3000)
+RESULT: PASS
+
+### Part 6 - whole queue: one job per notification (502 + 3000)
+PASS  delivery queue holds exactly one job per notification (no extra duplicates)  (jobs 3502, expected 3502)
+RESULT: PASS
+
+### Logs
+API request log lines written: 3526 (each has requestId, method, route, status, durationMs, clientId)
+Secret scan of all API and relay logs (API key, DATABASE_URL): none found
