@@ -39,6 +39,7 @@ const settingsKeys = [
   "BREAKER_REDIS_TIMEOUT_MS",
   "BREAKER_UNAVAILABLE_RETRY_MS",
   "NODE_ENV",
+  "UNSAFE_NO_DEDUPE",
 ];
 
 const sensitiveKeyPattern =

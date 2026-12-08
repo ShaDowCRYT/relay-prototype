@@ -7,8 +7,11 @@
 // Idempotency-Key. Every PASS/FAIL comes from the database only. Prints counts.
 //
 // Usage (start from an empty database: npm run dev:reset; stop any API/workers first):
-//   tsx --env-file=.env scripts/proof-no-duplicates.ts [--append]
+//   tsx --env-file=.env scripts/proof-no-duplicates.ts [--append] [--negative-control]
 // Output: printed, and saved to docs/proofs/phase-4-no-duplicates.txt (--append adds a run).
+// --negative-control (NODE_ENV development/test only): the workers run with UNSAFE_NO_DEDUPE=true
+// (providers ignore the idempotency key, the claim is skipped). The SAME checks then
+// must report FAIL; that shows they really can see duplicates. Saved to phase-4-negative-control.txt.
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -17,10 +20,11 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { createPool } from "../src/db/pool.js";
 import { SEED_CLIENT_ID } from "../src/db/seed-data.js";
-import { loadConfig, loadSeedConfig } from "../src/lib/config.js";
+import { fakeProviderSwitchAllowed, loadConfig, loadNodeEnv, loadSeedConfig } from "../src/lib/config.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const OUT_FILE = path.join(ROOT, "docs", "proofs", "phase-4-no-duplicates.txt");
+const NEGATIVE = process.argv.includes("--negative-control");
+const OUT_FILE = path.join(ROOT, "docs", "proofs", NEGATIVE ? "phase-4-negative-control.txt" : "phase-4-no-duplicates.txt");
 const TOTAL = 2000;
 const DUPLICATES = 500;
 const SEND_CONCURRENCY = 25;
@@ -84,7 +88,12 @@ function forceKill(proc: Proc) {
   running.delete(proc);
 }
 
-const WORKER_ENV = { FAKE_FAIL_RATE: "0.3", FAKE_TIMEOUT_RATE: "0.05", DELIVERY_CONCURRENCY: "10" };
+const WORKER_ENV: Record<string, string> = {
+  FAKE_FAIL_RATE: "0.3",
+  FAKE_TIMEOUT_RATE: "0.05",
+  DELIVERY_CONCURRENCY: "10",
+  ...(NEGATIVE ? { UNSAFE_NO_DEDUPE: "true", NODE_ENV: "development" } : {}),
+};
 const startApi = () => start("api", "src/index.ts");
 const startRelay = () => start("relay", "src/workers/run-outbox-relay.ts");
 const startWorker = (name: string) => start(name, "src/workers/run-delivery-worker.ts", WORKER_ENV);
@@ -115,8 +124,16 @@ async function sendAll(items: Array<{ key: string; userId: string }>, onProgress
 
 async function main() {
   const append = process.argv.includes("--append");
-  out(`=== Phase 4 no-duplicates proof, run ${runId} (started ${stamp()} UTC) ===`);
+  if (NEGATIVE && !fakeProviderSwitchAllowed(loadNodeEnv())) {
+    throw new Error("--negative-control only runs with NODE_ENV=development or test.");
+  }
+  out(`=== Phase 4 ${NEGATIVE ? "NEGATIVE CONTROL" : "no-duplicates proof"}, run ${runId} (started ${stamp()} UTC) ===`);
   out(`Real API, outbox relay and 2 delivery workers; FAKE_FAIL_RATE=0.3, FAKE_TIMEOUT_RATE=0.05; retries 5; breaker 5/10 s.`);
+  if (NEGATIVE) {
+    out("NEGATIVE CONTROL: workers run with UNSAFE_NO_DEDUPE=true -> the fake providers IGNORE the idempotency key and the");
+    out("worker SKIPS its claim. Same script, same checks, nothing weakened. Expected: RESULT FAIL on the duplicate checks.");
+    out("A PASS here would mean the checks cannot see duplicates at all.");
+  }
 
   const before = await num("SELECT count(*) AS n FROM notifications");
   if (before !== 0) throw new Error(`Database is not empty (${before} notifications). Run npm run dev:reset first.`);
@@ -142,6 +159,11 @@ async function main() {
   let workerA = startWorker("worker-a");
   const workerB = startWorker("worker-b");
   await Promise.all([waitForLog(workerA, "Recovery run"), waitForLog(workerB, "Recovery run")]);
+  if (NEGATIVE) {
+    // Make sure the switch really reached both workers, so a FAIL is caused by it.
+    await Promise.all([waitForLog(workerA, "UNSAFE_NO_DEDUPE is ON"), waitForLog(workerB, "UNSAFE_NO_DEDUPE is ON")]);
+    out(`${stamp()}  both workers logged "UNSAFE_NO_DEDUPE is ON"`);
+  }
   out(`${stamp()}  started API, outbox relay, worker A, worker B`);
 
   // Kill the relay after 600 sends, restart it after 1,200: notifications accepted
@@ -247,6 +269,10 @@ async function main() {
   const successRows = await num("SELECT count(*) AS n FROM provider_calls WHERE outcome = 'success'");
   check("provider success rows per delivery <= 1 (no message really sent twice)", maxSuccess <= 1, `max ${maxSuccess}`);
   check("successful provider sends equal sent deliveries", successRows === sent, `success rows ${successRows}, sent ${sent}`);
+  const sentTwice = await num(
+    "SELECT count(*) AS n FROM (SELECT delivery_id FROM provider_calls WHERE outcome = 'success' GROUP BY delivery_id HAVING count(*) > 1) x",
+  );
+  out(`info: deliveries really sent more than once: ${sentTwice}; extra real sends: ${successRows - (successRows > 0 ? await num("SELECT count(DISTINCT delivery_id) AS n FROM provider_calls WHERE outcome = 'success'") : 0)}`);
 
   const { rows: outcomes } = await pool.query<{ outcome: string; n: string }>(
     "SELECT outcome, count(*) AS n FROM provider_calls GROUP BY outcome ORDER BY outcome",
