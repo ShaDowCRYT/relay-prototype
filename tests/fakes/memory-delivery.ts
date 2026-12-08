@@ -1,8 +1,11 @@
-// In-memory versions of the delivery store and provider call log, with the same
-// rules as the Postgres ones (one row per channel, one live claim, one success per
-// key). The real Postgres behaviour is proven in docs/proofs/phase-3a-delivery.txt.
-import type { ProviderCallLog, ProviderCallOutcome } from "../../src/adapters/fake-provider.js";
+// In-memory versions of the delivery store, provider call log, and breaker store,
+// with the same rules as the real ones (one row per channel, one live claim, one
+// success per key, only due rows claimable). Real Postgres/Redis behaviour is
+// proven in docs/proofs/phase-3a-delivery.txt and docs/proofs/phase-3b-*.txt.
+import type { ProviderCallOutcome } from "../../src/adapters/fake-provider.js";
+import type { ProviderCallLog } from "../../src/adapters/fake-provider.js";
 import type { Channel } from "../../src/domain/channel-strategy.js";
+import { CLOSED, type BreakerState, type BreakerStore } from "../../src/domain/circuit-breaker.js";
 import type { NotificationStatus } from "../../src/domain/notifications.js";
 import type { DeliveryContext, DeliveryRow, DeliveryStore } from "../../src/workers/delivery-processor.js";
 
@@ -38,6 +41,7 @@ type Delivery = {
   channel: Channel;
   status: DeliveryRow["status"];
   claimedUntil: number | null;
+  nextAttemptAt: number;
   attempts: number;
   providerMessageId: string | null;
   lastError: string | null;
@@ -46,9 +50,17 @@ type Delivery = {
 export class MemoryDeliveryStore implements DeliveryStore {
   contexts = new Map<string, DeliveryContext>();
   deliveries: Delivery[] = [];
+  deadLetters: Array<{ deliveryId: string; reason: string }> = [];
   statuses = new Map<string, NotificationStatus>();
-  clock = 0;
+  /** Fake clock in ms. Tests move it forward. */
+  clock: number;
   private nextId = 1;
+
+  constructor(start: Date) {
+    this.clock = start.getTime();
+  }
+
+  now = () => new Date(this.clock);
 
   async loadContext(id: string) {
     return this.contexts.get(id) ?? null;
@@ -63,31 +75,54 @@ export class MemoryDeliveryStore implements DeliveryStore {
         channel,
         status: "pending",
         claimedUntil: null,
+        nextAttemptAt: this.clock,
         attempts: 0,
         providerMessageId: null,
         lastError: null,
       };
       this.deliveries.push(row);
     }
-    return { id: row.id, status: row.status };
+    return { id: row.id, status: row.status, attempts: row.attempts, nextAttemptAt: new Date(row.nextAttemptAt) };
   }
 
   async claim(id: string, leaseMs: number) {
     const row = this.row(id);
-    if (row.status !== "pending" || (row.claimedUntil !== null && row.claimedUntil >= this.clock)) return false;
+    if (row.status !== "pending" || row.nextAttemptAt > this.clock) return false;
+    if (row.claimedUntil !== null && row.claimedUntil >= this.clock) return false;
     row.claimedUntil = this.clock + leaseMs;
-    row.attempts += 1;
     return true;
   }
 
   async markSent(id: string, providerMessageId: string) {
     const row = this.row(id);
-    if (row.status === "pending") Object.assign(row, { status: "sent", providerMessageId, claimedUntil: null });
+    if (row.status === "pending") Object.assign(row, { status: "sent", providerMessageId, claimedUntil: null, attempts: row.attempts + 1 });
   }
 
-  async markFailed(id: string, reason: string) {
+  async scheduleRetry(id: string, reason: string, delayMs: number) {
     const row = this.row(id);
-    if (row.status === "pending") Object.assign(row, { status: "failed", lastError: reason, claimedUntil: null });
+    if (row.status === "pending") {
+      Object.assign(row, { attempts: row.attempts + 1, lastError: reason, claimedUntil: null, nextAttemptAt: this.clock + delayMs });
+    }
+  }
+
+  async markDead(id: string, reason: string) {
+    const row = this.row(id);
+    if (row.status !== "pending") return;
+    Object.assign(row, { status: "dead", attempts: row.attempts + 1, lastError: reason, claimedUntil: null });
+    this.deadLetters.push({ deliveryId: id, reason });
+  }
+
+  async deferForBreaker(id: string, retryAt: Date) {
+    const row = this.row(id);
+    if (row.status === "pending") Object.assign(row, { nextAttemptAt: retryAt.getTime(), claimedUntil: null });
+  }
+
+  async nextDueAt(notificationId: string) {
+    const times = this.deliveries
+      .filter((d) => d.notificationId === notificationId && d.status === "pending")
+      .filter((d) => d.claimedUntil === null || d.claimedUntil < this.clock)
+      .map((d) => d.nextAttemptAt);
+    return times.length > 0 ? new Date(Math.min(...times)) : null;
   }
 
   async markNoChannels(notificationId: string) {
@@ -107,5 +142,38 @@ export class MemoryDeliveryStore implements DeliveryStore {
     const row = this.deliveries.find((d) => d.id === id);
     if (!row) throw new Error(`no delivery ${id}`);
     return row;
+  }
+}
+
+export class MemoryBreakerStore implements BreakerStore {
+  states = new Map<string, BreakerState>();
+  probes = new Map<string, number>();
+
+  constructor(private readonly clock: () => number) {}
+
+  async get(provider: string) {
+    return this.states.get(provider) ?? CLOSED;
+  }
+
+  async set(provider: string, state: BreakerState) {
+    this.states.set(provider, state);
+  }
+
+  async addFailure(provider: string) {
+    const current = await this.get(provider);
+    const next = { ...current, failures: current.failures + 1 };
+    this.states.set(provider, next);
+    return next.failures;
+  }
+
+  async takeProbe(provider: string, ttlMs: number) {
+    const heldUntil = this.probes.get(provider);
+    if (heldUntil !== undefined && heldUntil > this.clock()) return false;
+    this.probes.set(provider, this.clock() + ttlMs);
+    return true;
+  }
+
+  async releaseProbe(provider: string) {
+    this.probes.delete(provider);
   }
 }

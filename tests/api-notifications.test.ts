@@ -10,7 +10,10 @@ import type {
   NotificationStore,
   NotificationView,
 } from "../src/domain/notifications.js";
+import type { BreakerState } from "../src/domain/circuit-breaker.js";
+import type { DeadLetterStore, DeadLetterView, RequeueResult } from "../src/domain/dead-letters.js";
 import { hashApiKey } from "../src/lib/api-key.js";
+import type { DeliveryJob, PublishOptions } from "../src/workers/delivery-queue.js";
 
 // Fake stores: same contract as the Postgres ones, kept in memory. The real
 // Postgres behaviour (one transaction, ON CONFLICT) is proven separately in
@@ -69,21 +72,70 @@ class FakeNotifications implements NotificationStore {
   }
 }
 
+// Dead letters: one for client A. The real Postgres version (joins up to the
+// notification's client, FOR UPDATE) is proven in docs/proofs/phase-3b-retry-and-dead-letters.txt.
+const DEAD_LETTER_A = "20000000-0000-4000-8000-00000000000a";
+
+class FakeDeadLetters implements DeadLetterStore {
+  retried = new Set<string>();
+  async listForClient(clientId: string, limit: number): Promise<DeadLetterView[]> {
+    if (clientId !== CLIENT_A.id) return [];
+    return [
+      {
+        id: DEAD_LETTER_A,
+        deliveryId: "30000000-0000-4000-8000-00000000000a",
+        notificationId: "10000000-0000-4000-8000-00000000000a",
+        channel: "push",
+        reason: "ProviderError: fake-push: rejected",
+        createdAt: new Date("2026-12-08T10:00:00Z"),
+        retriedAt: this.retried.has(DEAD_LETTER_A) ? new Date("2026-12-08T10:05:00Z") : null,
+      },
+    ].slice(0, limit);
+  }
+  async requeueForClient(clientId: string, id: string): Promise<RequeueResult> {
+    if (clientId !== CLIENT_A.id || id !== DEAD_LETTER_A) return { kind: "not_found" };
+    if (this.retried.has(id)) return { kind: "already_retried" };
+    this.retried.add(id);
+    return { kind: "requeued", deadLetterId: id, deliveryId: "30000000-0000-4000-8000-00000000000a", notificationId: "10000000-0000-4000-8000-00000000000a" };
+  }
+}
+
 let server: Server;
 let baseUrl: string;
 let notifications: FakeNotifications;
+let deadLetters: FakeDeadLetters;
 let databaseUp = true;
+let redisUp = true;
+const published: Array<{ job: DeliveryJob; options?: PublishOptions }> = [];
+const breakerStates: Record<string, BreakerState> = {
+  "fake-push": { state: "open", failures: 0, openUntil: Date.parse("2026-12-08T10:00:10Z") },
+  "fake-email": { state: "closed", failures: 2, openUntil: 0 },
+};
 
 beforeAll(async () => {
   notifications = new FakeNotifications();
+  deadLetters = new FakeDeadLetters();
   const app = createApp({
     clients: new FakeClients(),
     notifications: {
       accept: (input) => notifications.accept(input),
       findForClient: (clientId, id) => notifications.findForClient(clientId, id),
     },
+    deadLetters: {
+      listForClient: (clientId, limit) => deadLetters.listForClient(clientId, limit),
+      requeueForClient: (clientId, id) => deadLetters.requeueForClient(clientId, id),
+    },
+    publisher: {
+      publish: async (job, options) => {
+        published.push({ job, options });
+      },
+    },
     checkDatabase: async () => {
       if (!databaseUp) throw new Error("down");
+    },
+    readBreakers: async () => {
+      if (!redisUp) throw new Error("redis down");
+      return breakerStates;
     },
   });
   server = app.listen(0);
@@ -98,7 +150,10 @@ afterAll(async () => {
 beforeEach(() => {
   notifications.saved.clear();
   notifications.outboxRows = 0;
+  deadLetters.retried.clear();
+  published.length = 0;
   databaseUp = true;
+  redisUp = true;
 });
 
 const validBody = { userId: "user-0001", title: "Hi", body: "Your order shipped" };
@@ -248,5 +303,73 @@ describe("GET /health", () => {
     expect((await fetch(`${baseUrl}/health`)).status).toBe(200);
     databaseUp = false;
     expect((await fetch(`${baseUrl}/health`)).status).toBe(503);
+  });
+
+  it("shows each provider's circuit breaker state", async () => {
+    const body = (await (await fetch(`${baseUrl}/health`)).json()) as Record<string, unknown>;
+    expect(body).toEqual({
+      status: "ok",
+      database: "ok",
+      breakers: {
+        "fake-push": { state: "open", failuresInARow: 0, openUntil: "2026-12-08T10:00:10.000Z" },
+        "fake-email": { state: "closed", failuresInARow: 2, openUntil: null },
+      },
+    });
+  });
+
+  it("stays 200 when Redis is down (accepting still works through the outbox), breakers unavailable", async () => {
+    redisUp = false;
+    const res = await fetch(`${baseUrl}/health`);
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as Record<string, unknown>).breakers).toBe("unavailable");
+  });
+});
+
+describe("dead letters", () => {
+  const as = (key: string) => ({ authorization: `Bearer ${key}` });
+
+  it("GET /v1/dead-letters lists the client's own dead letters", async () => {
+    const res = await fetch(`${baseUrl}/v1/dead-letters`, { headers: as(API_KEY_A) });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { items: Array<Record<string, unknown>> };
+    expect(body.items).toEqual([
+      expect.objectContaining({ id: DEAD_LETTER_A, channel: "push", reason: "ProviderError: fake-push: rejected", retriedAt: null }),
+    ]);
+  });
+
+  it("another client sees none of them", async () => {
+    const res = await fetch(`${baseUrl}/v1/dead-letters`, { headers: as(API_KEY_B) });
+    expect(((await res.json()) as { items: unknown[] }).items).toEqual([]);
+  });
+
+  it("needs an API key, and validates limit", async () => {
+    expect((await fetch(`${baseUrl}/v1/dead-letters`)).status).toBe(401);
+    expect((await fetch(`${baseUrl}/v1/dead-letters?limit=0`, { headers: as(API_KEY_A) })).status).toBe(400);
+  });
+
+  it("POST retry requeues it and queues a job with a NEW job id", async () => {
+    const res = await fetch(`${baseUrl}/v1/dead-letters/${DEAD_LETTER_A}/retry`, { method: "POST", headers: as(API_KEY_A) });
+    expect(res.status).toBe(202);
+    expect(await res.json()).toMatchObject({ deadLetterId: DEAD_LETTER_A, status: "requeued" });
+    expect(published).toHaveLength(1);
+    expect(published[0]?.job).toEqual({ notificationId: "10000000-0000-4000-8000-00000000000a" });
+    expect(published[0]?.options?.jobId).toMatch(/^10000000-0000-4000-8000-00000000000a-retry-/);
+  });
+
+  it("another client's dead letter id returns 404 and queues nothing", async () => {
+    const res = await fetch(`${baseUrl}/v1/dead-letters/${DEAD_LETTER_A}/retry`, { method: "POST", headers: as(API_KEY_B) });
+    expect(res.status).toBe(404);
+    expect(published).toHaveLength(0);
+  });
+
+  it("retrying the same dead letter twice returns 409", async () => {
+    await fetch(`${baseUrl}/v1/dead-letters/${DEAD_LETTER_A}/retry`, { method: "POST", headers: as(API_KEY_A) });
+    const again = await fetch(`${baseUrl}/v1/dead-letters/${DEAD_LETTER_A}/retry`, { method: "POST", headers: as(API_KEY_A) });
+    expect(again.status).toBe(409);
+    expect(published).toHaveLength(1);
+  });
+
+  it("a non-UUID id returns 400", async () => {
+    expect((await fetch(`${baseUrl}/v1/dead-letters/nope/retry`, { method: "POST", headers: as(API_KEY_A) })).status).toBe(400);
   });
 });
