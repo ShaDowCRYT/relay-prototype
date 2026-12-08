@@ -7,7 +7,7 @@ import type { ProviderCallLog } from "../../src/adapters/fake-provider.js";
 import type { Channel } from "../../src/domain/channel-strategy.js";
 import { CLOSED, type BreakerState, type BreakerStore } from "../../src/domain/circuit-breaker.js";
 import type { NotificationStatus } from "../../src/domain/notifications.js";
-import type { DeliveryContext, DeliveryRow, DeliveryStore } from "../../src/workers/delivery-processor.js";
+import type { ClaimResult, DeliveryContext, DeliveryRow, DeliveryStore } from "../../src/workers/delivery-processor.js";
 
 export type Call = {
   deliveryId: string;
@@ -82,15 +82,15 @@ export class MemoryDeliveryStore implements DeliveryStore {
       };
       this.deliveries.push(row);
     }
-    return { id: row.id, status: row.status, attempts: row.attempts, nextAttemptAt: new Date(row.nextAttemptAt) };
+    return { id: row.id, status: row.status, attempts: row.attempts };
   }
 
-  async claim(id: string, leaseMs: number) {
+  async claim(id: string, leaseMs: number): Promise<ClaimResult> {
     const row = this.row(id);
-    if (row.status !== "pending" || row.nextAttemptAt > this.clock) return false;
-    if (row.claimedUntil !== null && row.claimedUntil >= this.clock) return false;
+    if (row.status !== "pending" || (row.claimedUntil !== null && row.claimedUntil >= this.clock)) return "held";
+    if (row.nextAttemptAt > this.clock) return "not_due";
     row.claimedUntil = this.clock + leaseMs;
-    return true;
+    return "claimed";
   }
 
   async markSent(id: string, providerMessageId: string) {

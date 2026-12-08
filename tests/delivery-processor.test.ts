@@ -31,7 +31,7 @@ function setup(options: { push?: Step[]; email?: Step[]; preferences?: UserPrefe
   const breakerStore = new MemoryBreakerStore(() => store.clock);
   const push = new ScriptedAdapter("push", "fake-push", options.push ?? ["ok"]);
   const email = new ScriptedAdapter("email", "fake-email", options.email ?? ["ok"]);
-  const breakerOptions = { failureThreshold: options.threshold ?? 100, openMs: 10_000, probeTtlMs: 4000 };
+  const breakerOptions = { failureThreshold: options.threshold ?? 100, openMs: 10_000, probeTtlMs: 4000, storeTimeoutMs: 200, unavailableRetryMs: 5000 };
   store.contexts.set("n1", {
     notificationId: "n1",
     userId: "user-0001",
@@ -196,6 +196,19 @@ describe("processNotification: circuit breaker (PATTERN: Circuit breaker)", () =
     await processNotification(deps, "n1");
     expect((await breakerStore.get("fake-push")).state).toBe("open");
     expect((await breakerStore.get("fake-email")).state).toBe("closed");
+  });
+
+  it("Redis down (breaker state unreadable): fails closed, no provider call, no attempt used, retry later", async () => {
+    const { store, deps, push, email, breakerStore } = setup();
+    breakerStore.get = async () => {
+      throw new Error("Stream isn't writeable and enableOfflineQueue options is false");
+    };
+    const result = await processNotification(deps, "n1");
+    expect(result).toMatchObject({ channels: { push: "breaker_unavailable", email: "breaker_unavailable" }, status: null });
+    expect(push.keys).toHaveLength(0);
+    expect(email.keys).toHaveLength(0);
+    expect(store.deliveries.map((d) => [d.status, d.attempts])).toEqual([["pending", 0], ["pending", 0]]);
+    expect(result.kind === "processed" && result.resumeAt?.getTime()).toBe(NOON_UTC.getTime() + 5000);
   });
 });
 

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { CircuitBreaker } from "../src/domain/circuit-breaker.js";
+import { CircuitBreaker, type BreakerStore } from "../src/domain/circuit-breaker.js";
 import { isFinalAttempt, retryDelayMs, type RetryPolicy } from "../src/domain/retry-policy.js";
 import { MemoryBreakerStore } from "./fakes/memory-delivery.js";
 
@@ -29,7 +29,7 @@ describe("circuit breaker state machine (PATTERN: Circuit breaker)", () => {
   function setup() {
     let now = 1_000_000;
     const store = new MemoryBreakerStore(() => now);
-    const breaker = new CircuitBreaker("fake-push", store, { failureThreshold: 3, openMs: 10_000, probeTtlMs: 4000 }, () => now);
+    const breaker = new CircuitBreaker("fake-push", store, { failureThreshold: 3, openMs: 10_000, probeTtlMs: 4000, storeTimeoutMs: 200, unavailableRetryMs: 5000 }, () => now);
     return { store, breaker, advance: (ms: number) => (now += ms), now: () => now };
   }
 
@@ -102,5 +102,52 @@ describe("circuit breaker state machine (PATTERN: Circuit breaker)", () => {
     const openUntil = (await store.get("fake-push")).openUntil;
     expect(await breaker.recordFailure(early)).toBe("open");
     expect((await store.get("fake-push")).openUntil).toBe(openUntil);
+  });
+});
+
+describe("circuit breaker when Redis is down: fails CLOSED", () => {
+  const options = { failureThreshold: 3, openMs: 10_000, probeTtlMs: 4000, storeTimeoutMs: 50, unavailableRetryMs: 5000 };
+  const NOW = 2_000_000;
+
+  // A store whose every call fails the way ioredis does with enableOfflineQueue: false.
+  const brokenStore: BreakerStore = {
+    get: async () => {
+      throw new Error("Stream isn't writeable and enableOfflineQueue options is false");
+    },
+    set: async () => {
+      throw new Error("down");
+    },
+    addFailure: async () => {
+      throw new Error("down");
+    },
+    takeProbe: async () => {
+      throw new Error("down");
+    },
+    releaseProbe: async () => {
+      throw new Error("down");
+    },
+  };
+  // A store that never answers (connected but stuck).
+  const hangingStore: BreakerStore = {
+    get: () => new Promise<never>(() => undefined),
+    set: () => new Promise<never>(() => undefined),
+    addFailure: () => new Promise<never>(() => undefined),
+    takeProbe: () => new Promise<never>(() => undefined),
+    releaseProbe: () => new Promise<never>(() => undefined),
+  };
+
+  it.each([
+    ["throws", brokenStore],
+    ["hangs past the timeout", hangingStore],
+  ])("if the store %s: NOT allowed, try again after unavailableRetryMs", async (_label, store) => {
+    const breaker = new CircuitBreaker("fake-push", store, options, () => NOW);
+    expect(await breaker.acquire()).toEqual({ allowed: false, retryAt: new Date(NOW + 5000), state: "unavailable" });
+  });
+
+  it("recording a result never throws or hangs while the store is down", async () => {
+    const breaker = new CircuitBreaker("fake-push", hangingStore, options, () => NOW);
+    const gate = { allowed: true, probe: false } as const;
+    await expect(breaker.recordSuccess(gate)).resolves.toBe("unavailable");
+    await expect(new CircuitBreaker("fake-push", brokenStore, options, () => NOW).recordFailure(gate)).resolves.toBe("unavailable");
   });
 });
