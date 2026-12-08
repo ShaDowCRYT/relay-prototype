@@ -1,0 +1,61 @@
+=== Phase 4 no-duplicates proof, run 205402 (started 20:54:02 UTC) ===
+Real API, outbox relay and 2 delivery workers; FAKE_FAIL_RATE=0.3, FAKE_TIMEOUT_RATE=0.05; retries 5; breaker 5/10 s.
+Users: 900 seeded users without quiet hours.
+20:54:09  started API, outbox relay, worker A, worker B
+20:54:13  FORCE-KILLED the outbox relay after 600 notifications sent
+20:54:18  restarted the outbox relay (after 1200 sent)
+20:54:26  sent 2000 notifications, then 500 of them again with the same Idempotency-Key
+API answers (info only, not a check): first-time 202 2000/2000; repeats answered 202 with the original id and Idempotent-Replayed 500/500
+20:54:26  FORCE-KILLED worker A mid-run (deliveries sent so far: 811)
+deliveries the provider had SENT but no worker had saved yet (the crash window, includes worker B's sends in flight): 3 (just before the kill: 5)
+20:54:31  restarted worker A
+20:56:10  everything finished 99 s after the restart
+--- checks (database only) ---
+notifications 2000, distinct idempotency keys 2000, keys with more than one notification 0
+PASS  exactly one notification per idempotency key (2,000 keys, 2,500 requests)
+delivery rows 3466, distinct (notification, channel) 3466, pairs with more than one row 0
+PASS  exactly one deliveries row per (notification, channel)
+PASS  delivery rows match the channels the users' preferences allow  (expected 3466)
+deliveries: sent 3441, dead 25, pending 0, other 0
+PASS  every delivery ended sent or dead (none pending)
+notification statuses: delivered 1931, no_channels 44, partially_delivered 25
+PASS  every notification has a final status  (unfinished 0)
+PASS  provider success rows per delivery <= 1 (no message really sent twice)  (max 1)
+PASS  successful provider sends equal sent deliveries  (success rows 3441, sent 3441)
+provider calls 5325 vs deliveries 3466 (1.54 calls per delivery)
+provider calls by outcome: duplicate 1, failure 1607, success 3441, timeout 276
+dead letters: 25; outbox rows still pending: 0
+RESULT: PASS
+(process logs for this run: relay-proof-205402-nfR4Bk in the system temp folder)
+
+=== Phase 4 no-duplicates proof, run 205636 (started 20:56:36 UTC) ===
+Real API, outbox relay and 2 delivery workers; FAKE_FAIL_RATE=0.3, FAKE_TIMEOUT_RATE=0.05; retries 5; breaker 5/10 s.
+Users: 900 seeded users without quiet hours.
+20:56:44  started API, outbox relay, worker A, worker B
+20:56:49  FORCE-KILLED the outbox relay after 600 notifications sent
+20:56:57  restarted the outbox relay (after 1200 sent)
+20:57:14  sent 2000 notifications, then 500 of them again with the same Idempotency-Key
+API answers (info only, not a check): first-time 202 2000/2000; repeats answered 202 with the original id and Idempotent-Replayed 500/500
+20:57:14  FORCE-KILLED worker A mid-run (deliveries sent so far: 1024)
+deliveries the provider had SENT but no worker had saved yet (the crash window, includes worker B's sends in flight): 11 (just before the kill: 5)
+20:57:25  restarted worker A
+20:58:56  everything finished 91 s after the restart
+--- checks (database only) ---
+notifications 2000, distinct idempotency keys 2000, keys with more than one notification 0
+PASS  exactly one notification per idempotency key (2,000 keys, 2,500 requests)
+delivery rows 3466, distinct (notification, channel) 3466, pairs with more than one row 0
+PASS  exactly one deliveries row per (notification, channel)
+PASS  delivery rows match the channels the users' preferences allow  (expected 3466)
+deliveries: sent 3444, dead 22, pending 0, other 0
+PASS  every delivery ended sent or dead (none pending)
+notification statuses: delivered 1934, failed 2, no_channels 44, partially_delivered 20
+PASS  every notification has a final status  (unfinished 0)
+PASS  provider success rows per delivery <= 1 (no message really sent twice)  (max 1)
+PASS  successful provider sends equal sent deliveries  (success rows 3444, sent 3444)
+provider calls 5316 vs deliveries 3466 (1.53 calls per delivery)
+provider calls by outcome: duplicate 9, failure 1573, success 3444, timeout 290
+dead letters: 22; outbox rows still pending: 0
+RESULT: PASS
+(process logs for this run: relay-proof-205636-yR2L0V in the system temp folder)
+
+Secret scan of all 12 process logs from both runs (API key, DATABASE_URL): none found
