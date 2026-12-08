@@ -77,6 +77,8 @@ export type DeliveryDeps = {
   retry: RetryPolicy;
   sendTimeoutMs: number;
   leaseMs: number;
+  /** NEGATIVE CONTROL ONLY (UNSAFE_NO_DEDUPE): send without taking the claim. */
+  unsafeSkipClaim?: boolean;
   now?: () => Date;
   random?: () => number;
 };
@@ -119,9 +121,13 @@ async function deliverChannel(
   const { store } = deps;
   const row = await store.ensureDelivery(context.notificationId, channel);
   if (row.status !== "pending") return "already_done";
-  const claim = await store.claim(row.id, deps.leaseMs);
-  if (claim === "not_due") return "not_due";
-  if (claim === "held") return "claimed_elsewhere";
+  // The claim is protection layer 2: only one worker may send this delivery at a time.
+  // Skipped ONLY in the negative control, to prove the proof notices when it is gone.
+  if (!deps.unsafeSkipClaim) {
+    const claim = await store.claim(row.id, deps.leaseMs);
+    if (claim === "not_due") return "not_due";
+    if (claim === "held") return "claimed_elsewhere";
+  }
 
   // PATTERN: Circuit breaker. While open, do not call the provider at all: keep the
   // delivery pending and come back after the wait. This does not use up an attempt.

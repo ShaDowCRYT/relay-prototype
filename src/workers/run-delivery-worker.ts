@@ -22,6 +22,9 @@ import { recover } from "./recovery.js";
 
 async function main(): Promise<void> {
   const config = loadDeliveryWorkerConfig();
+  if (config.UNSAFE_NO_DEDUPE) {
+    logger.warn("UNSAFE_NO_DEDUPE is ON (negative control): providers ignore idempotency keys and the claim is skipped. Duplicates WILL happen.");
+  }
   // Each job may touch the database a few times at once (one per channel).
   const pool = createPool(config.DATABASE_URL, Math.min(config.DELIVERY_CONCURRENCY * 2, 20));
   // BullMQ's own connection: it must wait for Redis to come back, never give up.
@@ -39,6 +42,7 @@ async function main(): Promise<void> {
     failRate: config.FAKE_FAIL_RATE,
     timeoutRate: config.FAKE_TIMEOUT_RATE,
     latencyMs: config.FAKE_LATENCY_MS,
+    ignoreIdempotencyKey: config.UNSAFE_NO_DEDUPE,
   };
   const adapters = new Map<Channel, ChannelAdapter>([
     ["push", createFakePush(switchOn ? { ...fake, isDown: downSwitch(fastFail, "fake-push") } : fake)],
@@ -66,6 +70,7 @@ async function main(): Promise<void> {
     },
     sendTimeoutMs: config.DELIVERY_SEND_TIMEOUT_MS,
     leaseMs: config.DELIVERY_LEASE_MS,
+    unsafeSkipClaim: config.UNSAFE_NO_DEDUPE,
   };
 
   const worker = new Worker(
@@ -107,6 +112,7 @@ async function main(): Promise<void> {
       breakerOpenMs: config.BREAKER_OPEN_MS,
       nodeEnv: config.NODE_ENV,
       fakeProviderSwitch: switchOn ? "enabled" : "disabled",
+      unsafeNoDedupe: config.UNSAFE_NO_DEDUPE,
     });
   });
   worker.on("error", (error) => logger.error("Delivery worker error", describeError(error)));

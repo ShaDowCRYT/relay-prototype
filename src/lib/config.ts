@@ -78,6 +78,15 @@ const deliveryWorkerSchema = databaseSchema
     // Outbox drain during recovery uses the relay's settings.
     OUTBOX_BATCH_SIZE: z.coerce.number().int().min(1).max(1000).default(100),
     OUTBOX_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(100).default(20),
+    // NEGATIVE CONTROL ONLY. "true" turns OFF two duplicate protections on purpose, to
+    // prove the Phase 4 checks can actually catch duplicates: the fake providers ignore
+    // the idempotency key, and the worker skips its claim (lease). Refused outside
+    // development or test (see the refine below). Never set this anywhere real.
+    UNSAFE_NO_DEDUPE: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
+  })
+  .refine((c) => !c.UNSAFE_NO_DEDUPE || fakeProviderSwitchAllowed(c.NODE_ENV), {
+    message: "UNSAFE_NO_DEDUPE=true is only allowed with NODE_ENV=development or test",
+    path: ["UNSAFE_NO_DEDUPE"],
   })
   .refine((c) => c.DELIVERY_LEASE_MS > c.DELIVERY_SEND_TIMEOUT_MS * 2, {
     message: "DELIVERY_LEASE_MS must be more than twice DELIVERY_SEND_TIMEOUT_MS",

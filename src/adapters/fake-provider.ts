@@ -43,6 +43,11 @@ export type FakeProviderOptions = {
   hangMs?: number;
   /** When this says true, the provider is fully down: every call fails. Used by drills. */
   isDown?: () => Promise<boolean>;
+  /**
+   * NEGATIVE CONTROL ONLY: behave like a provider with NO idempotency support. Every
+   * call is treated as a brand-new message, even with a key it has seen before.
+   */
+  ignoreIdempotencyKey?: boolean;
   random?: () => number;
   wait?: (ms: number) => Promise<unknown>;
 };
@@ -55,11 +60,19 @@ export class FakeProvider implements ChannelAdapter {
   constructor(options: FakeProviderOptions) {
     this.channel = options.channel;
     this.provider = options.provider;
-    this.options = { hangMs: 10_000, random: Math.random, wait: sleep, isDown: async () => false, ...options };
+    this.options = {
+      hangMs: 10_000,
+      random: Math.random,
+      wait: sleep,
+      isDown: async () => false,
+      ignoreIdempotencyKey: false,
+      ...options,
+    };
   }
 
   async send(message: ChannelMessage, idempotencyKey: string): Promise<SendResult> {
-    const { log, random, wait, failRate, timeoutRate, hangMs, isDown } = this.options;
+    const { log, random, wait, failRate, timeoutRate, hangMs, isDown, ignoreIdempotencyKey } = this.options;
+    if (ignoreIdempotencyKey) return this.sendWithoutMemory(message, idempotencyKey);
     // Relay always uses the delivery id as the idempotency key, so the call log can
     // link each call back to its delivery row.
     const call = { deliveryId: idempotencyKey, provider: this.provider, idempotencyKey };
@@ -104,6 +117,31 @@ export class FakeProvider implements ChannelAdapter {
       await wait(this.latency());
       return { providerMessageId: original ?? providerMessageId, duplicate: true };
     }
+    await wait(this.latency());
+    return { providerMessageId, duplicate: false };
+  }
+
+  // NEGATIVE CONTROL: no "have I sent this key before?" lookup, and each call is filed
+  // under its own unique key. The fake's database rule (one success per provider + key)
+  // therefore never sees two calls with the same key, exactly like a real provider that
+  // keeps no idempotency memory. The delivery id is still recorded on every call, so
+  // the proof can count real sends per delivery.
+  private async sendWithoutMemory(message: ChannelMessage, deliveryId: string): Promise<SendResult> {
+    const { log, random, wait, failRate, timeoutRate, hangMs } = this.options;
+    const call = { deliveryId, provider: this.provider, idempotencyKey: `${deliveryId}#no-memory-${randomUUID()}` };
+    const roll = random();
+    if (roll < timeoutRate) {
+      await log.record({ ...call, outcome: "timeout", providerMessageId: null });
+      await wait(hangMs);
+      throw new ProviderError(this.provider, "no answer (hung)");
+    }
+    if (roll < timeoutRate + failRate) {
+      await log.record({ ...call, outcome: "failure", providerMessageId: null });
+      await wait(this.latency());
+      throw new ProviderError(this.provider, `rejected the ${this.channel} message for ${message.userId}`);
+    }
+    const providerMessageId = `${this.provider}-${randomUUID()}`;
+    await log.record({ ...call, outcome: "success", providerMessageId });
     await wait(this.latency());
     return { providerMessageId, duplicate: false };
   }
