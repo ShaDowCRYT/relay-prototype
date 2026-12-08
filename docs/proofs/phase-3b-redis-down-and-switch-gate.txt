@@ -1,0 +1,105 @@
+Fixes after Phase 3b: (1) fake provider switch only in development/test, (2) circuit breaker fails CLOSED when Redis is down
+Date: 2026-12-08T20:19Z. Real API (3200), Postgres (5441), Redis (6391). Scripts: scripts/proof-accept-outbox.ts, scripts/proof-delivery.ts.
+
+### Proof 1 - the fake provider switch only works in development or test
+--- the drill script refuses under NODE_ENV=production:
+ERROR: The fake provider switch only works with NODE_ENV=development or test (it is production).
+exit code: 1
+--- switch fake-push DOWN (script under NODE_ENV=development), then a worker with NODE_ENV=production:
+fake-push is now DOWN.
+worker says: "nodeEnv":"production","fakeProviderSwitch":"disabled"
+PASS  all 50 requests returned 202  ({"202":50})
+Queue idle after 0 s.
+push calls: 44, push failures: 0, push deliveries sent: 44 of 44
+PASS  production worker ignored the switch: every push call succeeded
+--- same switch still DOWN, now a worker with NODE_ENV=development:
+worker says: "nodeEnv":"development","fakeProviderSwitch":"enabled"
+PASS  all 20 requests returned 202  ({"202":20})
+push failures now: 9
+PASS  development worker obeyed the switch (push is down)
+fake-push is now UP.
+Queue idle after 6 s.
+after switching push back UP: deliveries pending 0, sent 124, dead 0
+
+### Proof 2, run 1 (before the clock fix): Redis stopped ~20:06:45-20:08:00 UTC
+- Provider calls stopped at 134 for the whole outage and the worker stayed alive; afterwards 704/704 sent, once each, RESULT: PASS.
+- Real fail-CLOSED evidence: right after Redis came back (20:08:06), BullMQ's connection had reconnected and jobs
+  started, but the breaker's fast-fail connection was still reconnecting. The breaker could not read its state and
+  refused 12 times ('breaker_unavailable'): no provider call, the delivery waited 5 s, then it was sent.
+- 17 sends in hand when Redis dropped (20:06:46): 'result not recorded', returned at once, did not hang.
+- BUG FOUND: 795 job runs for 400 notifications. The worker compared next_attempt_at (written by Postgres's clock)
+  with its own clock, so brand-new rows looked 'not due' and each job postponed itself. FIXED: the claim (in Postgres,
+  same clock) now decides due / not due / held. Run 3 below: 410 job runs, 0 'not_due'.
+
+### Proof 2, run 2 (after the clock fix) - FAILED, kept as an honest finding
+Provider answers were 0.75-2.25 s against a 2 s send timeout (my choice of FAKE_LATENCY_MS=1500).
+PASS  all 400 requests returned 202  ({"202":400})
+PASS  no duplicate delivery rows: one per (notification, channel)  (rows 704, distinct 704)
+PASS  delivery rows match the channels each user's preferences allow  (expected 704)
+PASS  every notification reached a final status  (unfinished 0)
+PASS  users with every channel off got no_channels and no deliveries  (no_channels 8, expected 8)
+deliveries: sent 703, dead 1, pending 0
+PASS  every delivery ended sent or dead; none stuck pending  (pending 0, other 0)
+provider calls by outcome: duplicate 161, success 704
+PASS  no delivery was ever really sent twice (max successful provider sends per delivery = 1)  (max 1)
+PASS  every 'sent' delivery has exactly one successful provider send  (bad 0)
+PASS  every 'sent' delivery stores the provider's real message id  (mismatch 0)
+sent only after one or more retries: 133
+FAIL  every 'dead' delivery has zero successful sends  (bad 1)
+PASS  every 'dead' delivery used all 5 attempts  (bad 0)
+PASS  every 'dead' delivery has exactly one open dead letter, and no other row has one  (dead without letter 0, letter without dead 0)
+deliveries the provider answered 'duplicate' (a repeat call was refused): 134
+FAIL  each of those is 'sent' with exactly one real send  (133 of 134)
+RESULT: FAIL (2)
+- Reading it: slow answers counted as timeouts even though the provider HAD sent. Retries got 'duplicate' -> sent
+  (133 deliveries). One delivery timed out on all 5 attempts and was marked dead although it was delivered once.
+  Nothing was ever sent twice (max 1). A dead letter retry would get 'duplicate' and correct it to sent.
+  This is a real limit: on a timeout Relay cannot know whether the provider sent. Recorded in decision 0003.
+
+### Proof 2 (clean run) - Redis stopped mid-run; provider answers 0.5-1.5 s, always inside the 2 s send timeout
+PASS  all 400 requests returned 202  ({"202":400})
+stopping Redis at 20:17:29
+--- Redis STOPPED (command returned) at 20:17:31 UTC
+GET /health during the outage: {"status":"ok","database":"ok","breakers":"unavailable"}
+20:17:32  provider calls 81  deliveries sent 81 pending 0  worker alive: yes
+20:17:38  provider calls 81  deliveries sent 81 pending 0  worker alive: yes
+20:17:43  provider calls 81  deliveries sent 81 pending 0  worker alive: yes
+20:17:48  provider calls 81  deliveries sent 81 pending 0  worker alive: yes
+20:17:54  provider calls 81  deliveries sent 81 pending 0  worker alive: yes
+20:17:59  provider calls 81  deliveries sent 81 pending 0  worker alive: yes
+20:18:05  provider calls 81  deliveries sent 81 pending 0  worker alive: yes
+20:18:10  provider calls 81  deliveries sent 81 pending 0  worker alive: yes
+starting Redis at 20:18:15
+--- Redis UP at 20:18:17 UTC
+Queue idle after 60 s.
+notifications 400, delivery rows 704, provider calls 704
+PASS  no duplicate delivery rows: one per (notification, channel)  (rows 704, distinct 704)
+PASS  delivery rows match the channels each user's preferences allow  (expected 704)
+notification statuses: delivered 392, no_channels 8
+PASS  every notification reached a final status  (unfinished 0)
+PASS  users with every channel off got no_channels and no deliveries  (no_channels 8, expected 8)
+deliveries: sent 704, dead 0, pending 0
+PASS  every delivery ended sent or dead; none stuck pending  (pending 0, other 0)
+provider calls by outcome: success 704
+PASS  no delivery was ever really sent twice (max successful provider sends per delivery = 1)  (max 1)
+PASS  every 'sent' delivery has exactly one successful provider send  (bad 0)
+PASS  every 'sent' delivery stores the provider's real message id  (mismatch 0)
+sent only after one or more retries: 0
+PASS  every 'dead' delivery has zero successful sends  (bad 0)
+PASS  every 'dead' delivery used all 5 attempts  (bad 0)
+PASS  every 'dead' delivery has exactly one open dead letter, and no other row has one  (dead without letter 0, letter without dead 0)
+deliveries the provider answered 'duplicate' (a repeat call was refused): 0
+PASS  each of those is 'sent' with exactly one real send  (0 of 0)
+RESULT: PASS
+--- from the worker log:
+job runs: 410 for 400 notifications; 'not_due' outcomes: 0
+sends in hand when Redis dropped -> result could not be recorded, did NOT hang: 14 (times: 20:17:30 20:17:31 )
+breaker failed closed (state unreadable -> no provider call): 0 channel runs
+worker process survived the whole outage: yes
+
+### What a full Redis outage means (for the Phase 5 drill)
+- Workers cannot fetch jobs at all, so provider calls stop whatever the breaker does.
+- The breaker's fail-closed rule protects jobs already in hand and the reconnect window (run 1: 12 refusals).
+- The API keeps accepting (202) and /health stays 200 with breakers 'unavailable'; the outbox holds the work.
+
+Secret scan of every API, relay and worker log from these runs (API key, DATABASE_URL): none found

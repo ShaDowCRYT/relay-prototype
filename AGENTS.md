@@ -76,7 +76,8 @@ Layer rules: routes never run SQL. Repositories are the only place SQL runs. Onl
 - `npm run worker:outbox` (outbox relay: moves pending outbox rows onto the BullMQ queue).
 - `npm run worker:delivery` (delivery worker: chooses channels, claims each delivery, asks the provider's circuit breaker, calls FakePush/FakeEmail, retries with backoff, marks dead + dead letter after the last attempt; runs recovery at startup and every minute).
 - Deliveries end `sent` or `dead`. API: `GET /v1/dead-letters`, `POST /v1/dead-letters/:id/retry` (own client only). `/health` shows breaker state.
-- Drills: `tsx --env-file=.env scripts/proof-delivery.ts provider <fake-push|fake-email|all> <down|up>` switches a fake provider fully off/on.
+- Drills: `tsx --env-file=.env scripts/proof-delivery.ts provider <fake-push|fake-email|all> <down|up>` switches a fake provider fully off/on. Only with `NODE_ENV=development` or `test` (missing = production = switch off).
+- Redis down: the API keeps accepting; workers cannot fetch jobs; the circuit breaker fails CLOSED (no provider call) for jobs in hand.
 - `npm run dev:reset` (LOCAL ONLY: empties notifications, outbox, deliveries, dead_letters, provider_calls, the queue, breakers and provider switches; keeps the seed; refuses unless localhost:5441 and localhost:6391). Run it before each proof or load test.
 - API auth: `Authorization: Bearer <RELAY_DEV_API_KEY>`. `POST /v1/notifications` needs an `Idempotency-Key` header.
 - `node scripts/verify.mjs` runs everything once at the end of a task.
