@@ -50,3 +50,13 @@ Messages that still fail after five attempts are moved to dead letters instead o
 
 Real testing showed that all 2,000 notifications were either sent or moved to dead letters, with none stuck or sent twice. When both providers were unavailable, the circuit breakers reduced unnecessary calls, and all 528 waiting deliveries were sent after the providers recovered. All 128 automated tests passed.
 
+## Phase 4: No-duplicates proof
+
+Phase 4 brought everything together in one proof script that tests the real Relay system. It runs the API, the outbox relay, and two delivery workers as separate programs. It sends 2,000 notifications, repeats 500 requests using the same idempotency keys, and force-kills both the relay and a worker before restarting them. This checks whether the system can recover from crashes without losing or duplicating messages.
+
+The proof checks the database directly instead of relying on API responses because an API can report success even when the background delivery process has not finished correctly. The database provides evidence of what actually happened. Both test runs confirmed that 2,500 requests created only 2,000 notifications, there were no duplicate delivery records, every delivery reached either sent or dead, and no notification was left unfinished.
+
+There were more provider calls than deliveries because failed attempts were retried and crashed workers sometimes repeated calls. This is safe because the same idempotency key is reused, allowing the provider to recognise an already-sent message and avoid sending it again. In other words, Relay may call a provider more than once, but each delivery should result in no more than one real send.
+
+Force-killing the relay and workers proves that Relay can recover from unexpected crashes, not just complete tasks when everything runs normally. Both independent runs passed, and 21 new automated tests were added to cover important edge cases.
+
