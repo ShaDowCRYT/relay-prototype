@@ -34,8 +34,21 @@ export const BULLMQ_LOCK_MS = 30_000;
 
 const rate = z.coerce.number().min(0).max(1);
 
+// Missing means "production": anything that only exists for drills stays OFF unless
+// someone deliberately says development or test.
+const nodeEnv = z.enum(["development", "test", "production"]).default("production");
+export type NodeEnv = z.infer<typeof nodeEnv>;
+
+/** The fake providers' Redis on/off switch is a drill tool: only in development or test. */
+export function fakeProviderSwitchAllowed(env: NodeEnv): boolean {
+  return env === "development" || env === "test";
+}
+
+const nodeEnvSchema = z.object({ NODE_ENV: nodeEnv });
+
 const deliveryWorkerSchema = databaseSchema
   .extend({
+    NODE_ENV: nodeEnv,
     REDIS_URL: z.string().min(1, "REDIS_URL is required"),
     DELIVERY_CONCURRENCY: z.coerce.number().int().min(1).max(100).default(10),
     // Give up on one provider call after this long (then the delivery is marked failed).
@@ -55,6 +68,10 @@ const deliveryWorkerSchema = databaseSchema
     // Circuit breaker: failures in a row that open it, and how long it stays open.
     BREAKER_FAILURE_THRESHOLD: z.coerce.number().int().min(1).max(1000).default(5),
     BREAKER_OPEN_MS: z.coerce.number().int().min(500).max(600_000).default(10_000),
+    // If the breaker's state cannot be read from Redis within this time, the breaker
+    // fails CLOSED (no provider call) and the delivery waits BREAKER_UNAVAILABLE_RETRY_MS.
+    BREAKER_REDIS_TIMEOUT_MS: z.coerce.number().int().min(50).max(10_000).default(500),
+    BREAKER_UNAVAILABLE_RETRY_MS: z.coerce.number().int().min(500).max(600_000).default(5000),
     // Recovery: a pending delivery this overdue (with no live claim) gets a fresh job.
     RECOVERY_STUCK_MS: z.coerce.number().int().min(5000).max(3_600_000).default(60_000),
     RECOVERY_INTERVAL_MS: z.coerce.number().int().min(5000).max(3_600_000).default(60_000),
@@ -115,6 +132,13 @@ export function loadOutboxRelayConfig(env: NodeJS.ProcessEnv = process.env): Out
 /** Settings for the delivery worker. Runs the startup guard. */
 export function loadDeliveryWorkerConfig(env: NodeJS.ProcessEnv = process.env): DeliveryWorkerConfig {
   return parse(deliveryWorkerSchema, env);
+}
+
+/** Just NODE_ENV (for drill scripts). Missing means production. */
+export function loadNodeEnv(env: NodeJS.ProcessEnv = process.env): NodeEnv {
+  const result = nodeEnvSchema.safeParse(env);
+  if (!result.success) throw new ConfigError("Invalid settings. NODE_ENV must be development, test, or production");
+  return result.data.NODE_ENV;
 }
 
 /** Settings for the seed script. Runs the startup guard. */

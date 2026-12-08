@@ -12,7 +12,7 @@ import { PgOutboxStore } from "../db/outbox-repository.js";
 import { createPool } from "../db/pool.js";
 import type { Channel } from "../domain/channel-strategy.js";
 import { CircuitBreaker } from "../domain/circuit-breaker.js";
-import { BULLMQ_LOCK_MS, loadDeliveryWorkerConfig } from "../lib/config.js";
+import { BULLMQ_LOCK_MS, fakeProviderSwitchAllowed, loadDeliveryWorkerConfig } from "../lib/config.js";
 import { describeError } from "../lib/errors.js";
 import { logger } from "../lib/logger.js";
 import { RedisBreakerStore } from "../lib/redis-breaker-store.js";
@@ -24,9 +24,16 @@ async function main(): Promise<void> {
   const config = loadDeliveryWorkerConfig();
   // Each job may touch the database a few times at once (one per channel).
   const pool = createPool(config.DATABASE_URL, Math.min(config.DELIVERY_CONCURRENCY * 2, 20));
+  // BullMQ's own connection: it must wait for Redis to come back, never give up.
   const connection = new Redis(config.REDIS_URL, { maxRetriesPerRequest: null });
+  // The breaker's (and drill switch's) connection must do the opposite: answer at once
+  // while Redis is down, so the breaker can fail closed instead of the worker hanging.
+  const fastFail = new Redis(config.REDIS_URL, { maxRetriesPerRequest: 1, enableOfflineQueue: false });
+  fastFail.on("error", () => undefined); // it reconnects by itself; failures show up as "unavailable"
   const store = new PgDeliveryStore(pool);
 
+  // The Redis on/off switch is a drill tool: only honoured in development or test.
+  const switchOn = fakeProviderSwitchAllowed(config.NODE_ENV);
   const fake = {
     log: new PgProviderCallLog(pool),
     failRate: config.FAKE_FAIL_RATE,
@@ -34,14 +41,16 @@ async function main(): Promise<void> {
     latencyMs: config.FAKE_LATENCY_MS,
   };
   const adapters = new Map<Channel, ChannelAdapter>([
-    ["push", createFakePush({ ...fake, isDown: downSwitch(connection, "fake-push") })],
-    ["email", createFakeEmail({ ...fake, isDown: downSwitch(connection, "fake-email") })],
+    ["push", createFakePush(switchOn ? { ...fake, isDown: downSwitch(fastFail, "fake-push") } : fake)],
+    ["email", createFakeEmail(switchOn ? { ...fake, isDown: downSwitch(fastFail, "fake-email") } : fake)],
   ]);
-  const breakerStore = new RedisBreakerStore(connection);
+  const breakerStore = new RedisBreakerStore(fastFail);
   const breakerOptions = {
     failureThreshold: config.BREAKER_FAILURE_THRESHOLD,
     openMs: config.BREAKER_OPEN_MS,
     probeTtlMs: config.DELIVERY_SEND_TIMEOUT_MS * 2,
+    storeTimeoutMs: config.BREAKER_REDIS_TIMEOUT_MS,
+    unavailableRetryMs: config.BREAKER_UNAVAILABLE_RETRY_MS,
   };
   const breakers = new Map(PROVIDERS.map((p) => [p, new CircuitBreaker(p, breakerStore, breakerOptions)] as const));
 
@@ -96,6 +105,8 @@ async function main(): Promise<void> {
       retryMaxAttempts: config.RETRY_MAX_ATTEMPTS,
       breakerThreshold: config.BREAKER_FAILURE_THRESHOLD,
       breakerOpenMs: config.BREAKER_OPEN_MS,
+      nodeEnv: config.NODE_ENV,
+      fakeProviderSwitch: switchOn ? "enabled" : "disabled",
     });
   });
   worker.on("error", (error) => logger.error("Delivery worker error", describeError(error)));
@@ -126,6 +137,7 @@ async function main(): Promise<void> {
     await worker.close();
     await publisher.close();
     connection.disconnect();
+    fastFail.disconnect();
     await pool.end();
     process.exit(0);
   };
