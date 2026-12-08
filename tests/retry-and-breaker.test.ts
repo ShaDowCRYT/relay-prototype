@@ -151,3 +151,63 @@ describe("circuit breaker when Redis is down: fails CLOSED", () => {
     await expect(new CircuitBreaker("fake-push", brokenStore, options, () => NOW).recordFailure(gate)).resolves.toBe("unavailable");
   });
 });
+
+describe("retry backoff edge cases (added in Phase 4)", () => {
+  it("never waits less than the base delay for the first failure (0 or negative counts as 1)", () => {
+    expect(retryDelayMs(0, POLICY, () => 0.5)).toBe(1000);
+    expect(retryDelayMs(-3, POLICY, () => 0.5)).toBe(1000);
+  });
+
+  it("with maxAttempts = 1 the first failure is already final", () => {
+    expect(isFinalAttempt(1, { ...POLICY, maxAttempts: 1 })).toBe(true);
+  });
+
+  it("every jittered wait stays inside +/-20% of its base and is never negative", () => {
+    for (let failed = 1; failed <= 6; failed++) {
+      const base = Math.min(1000 * 2 ** (failed - 1), POLICY.maxDelayMs);
+      for (let i = 0; i <= 100; i++) {
+        const delay = retryDelayMs(failed, POLICY, () => i / 100);
+        expect(delay).toBeGreaterThanOrEqual(Math.round(base * 0.8));
+        expect(delay).toBeLessThanOrEqual(Math.round(base * 1.2));
+      }
+    }
+  });
+
+  it("with no jitter configured, the wait is exact whatever the random value", () => {
+    expect(retryDelayMs(3, { ...POLICY, jitterRatio: 0 }, () => 0.99)).toBe(4000);
+  });
+});
+
+describe("circuit breaker edge cases (added in Phase 4)", () => {
+  const options = { failureThreshold: 1, openMs: 10_000, probeTtlMs: 4000, storeTimeoutMs: 200, unavailableRetryMs: 5000 };
+
+  it("a threshold of 1 opens on the very first failure, storing openUntil and resetting the count", async () => {
+    const now = 5_000_000;
+    const store = new MemoryBreakerStore(() => now);
+    const breaker = new CircuitBreaker("fake-email", store, options, () => now);
+    expect(await breaker.recordFailure(await breaker.acquire())).toBe("open");
+    expect(await store.get("fake-email")).toEqual({ state: "open", failures: 0, openUntil: now + 10_000 });
+  });
+
+  it("a success while already healthy does not write to the shared store", async () => {
+    const store = new MemoryBreakerStore(() => 0);
+    let writes = 0;
+    const set = store.set.bind(store);
+    store.set = async (provider, state) => {
+      writes += 1;
+      await set(provider, state);
+    };
+    const breaker = new CircuitBreaker("fake-push", store, options, () => 0);
+    await breaker.recordSuccess(await breaker.acquire());
+    expect(writes).toBe(0);
+  });
+
+  it("breakers for different providers share one store but never affect each other", async () => {
+    const store = new MemoryBreakerStore(() => 0);
+    const push = new CircuitBreaker("fake-push", store, options, () => 0);
+    const email = new CircuitBreaker("fake-email", store, options, () => 0);
+    await push.recordFailure(await push.acquire());
+    expect((await store.get("fake-push")).state).toBe("open");
+    expect(await email.acquire()).toEqual({ allowed: true, probe: false });
+  });
+});

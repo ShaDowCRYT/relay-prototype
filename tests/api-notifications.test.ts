@@ -199,6 +199,39 @@ describe("POST /v1/notifications", () => {
     expect(notifications.outboxRows).toBe(1);
   });
 
+  it("a replay returns the original createdAt too, not a new time (added in Phase 4)", async () => {
+    const first = (await (await post(validBody)).json()) as Record<string, unknown>;
+    const again = (await (await post(validBody)).json()) as Record<string, unknown>;
+    expect(again.createdAt).toBe(first.createdAt);
+  });
+
+  it("same key with a different userId (same text) is also 422 (added in Phase 4)", async () => {
+    await post(validBody);
+    const res = await post({ ...validBody, userId: "user-0002" });
+    expect(res.status).toBe(422);
+    expect(notifications.saved.size).toBe(1);
+  });
+
+  it("surrounding spaces in the text are trimmed, so the repeat counts as the same request (added in Phase 4)", async () => {
+    const first = await readJson(await post(validBody));
+    const res = await post({ ...validBody, title: `  ${validBody.title}  ` });
+    expect(res.status).toBe(202);
+    expect((await readJson(res)).id).toBe(first.id);
+  });
+
+  it.each([
+    ["a key with a space", "key 1"],
+    ["a key longer than 255 characters", "k".repeat(256)],
+  ])("returns 400 for %s (added in Phase 4)", async (_label, key) => {
+    const res = await post(validBody, { "idempotency-key": key });
+    expect(res.status).toBe(400);
+    expect(notifications.saved.size).toBe(0);
+  });
+
+  it("accepts a key of exactly 255 characters (added in Phase 4)", async () => {
+    expect((await post(validBody, { "idempotency-key": "k".repeat(255) })).status).toBe(202);
+  });
+
   it("rejects the same key reused for a different request with 422", async () => {
     await post(validBody);
     const res = await post({ ...validBody, body: "Something else" });
