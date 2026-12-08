@@ -71,3 +71,27 @@ describe("NODE_ENV gate for the fake provider switch", () => {
     expect(() => loadNodeEnv({ NODE_ENV: "dev" })).toThrow(ConfigError);
   });
 });
+
+describe("UNSAFE_NO_DEDUPE (negative control switch)", () => {
+  const base = { DATABASE_URL: "postgres://relay@localhost:5441/relay", REDIS_URL: "redis://localhost:6391" };
+
+  it("is OFF by default", () => {
+    expect(loadDeliveryWorkerConfig(base).UNSAFE_NO_DEDUPE).toBe(false);
+  });
+
+  it("is refused with NODE_ENV=production or a missing NODE_ENV", () => {
+    expect(() => loadDeliveryWorkerConfig({ ...base, UNSAFE_NO_DEDUPE: "true" })).toThrow(ConfigError);
+    expect(() => loadDeliveryWorkerConfig({ ...base, UNSAFE_NO_DEDUPE: "true", NODE_ENV: "production" })).toThrow(
+      "UNSAFE_NO_DEDUPE=true is only allowed with NODE_ENV=development or test",
+    );
+  });
+
+  it("is allowed only in development or test", () => {
+    expect(loadDeliveryWorkerConfig({ ...base, UNSAFE_NO_DEDUPE: "true", NODE_ENV: "development" }).UNSAFE_NO_DEDUPE).toBe(true);
+    expect(loadDeliveryWorkerConfig({ ...base, UNSAFE_NO_DEDUPE: "true", NODE_ENV: "test" }).UNSAFE_NO_DEDUPE).toBe(true);
+  });
+
+  it("accepts only the exact words true or false", () => {
+    expect(() => loadDeliveryWorkerConfig({ ...base, UNSAFE_NO_DEDUPE: "yes", NODE_ENV: "development" })).toThrow(ConfigError);
+  });
+});

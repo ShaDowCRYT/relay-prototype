@@ -53,3 +53,25 @@ describe("FakeProvider (Adapter)", () => {
     expect(log.calls.map((c) => c.provider)).toEqual(["fake-push", "fake-email"]);
   });
 });
+
+describe("FakeProvider with ignoreIdempotencyKey (negative control)", () => {
+  it("sends AGAIN for a key it has already sent: two real sends, never 'duplicate'", async () => {
+    const log = new MemoryCallLog();
+    const push = createFakePush({ log, failRate: 0, timeoutRate: 0, latencyMs: 0, random: () => 0.9, wait: noWait, ignoreIdempotencyKey: true });
+    const first = await push.send(message, "delivery-1");
+    const second = await push.send(message, "delivery-1");
+    expect(first.duplicate).toBe(false);
+    expect(second.duplicate).toBe(false);
+    expect(second.providerMessageId).not.toBe(first.providerMessageId);
+    // Counted by delivery id, the two real sends are visible.
+    expect(log.calls.filter((c) => c.deliveryId === "delivery-1" && c.outcome === "success")).toHaveLength(2);
+  });
+
+  it("without the flag the same two calls give one send and one duplicate (unchanged behaviour)", async () => {
+    const log = new MemoryCallLog();
+    const push = createFakePush({ log, failRate: 0, timeoutRate: 0, latencyMs: 0, random: () => 0.9, wait: noWait });
+    await push.send(message, "delivery-1");
+    expect((await push.send(message, "delivery-1")).duplicate).toBe(true);
+    expect(log.successes("delivery-1")).toBe(1);
+  });
+});

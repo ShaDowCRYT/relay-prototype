@@ -220,6 +220,14 @@ describe("processNotification: no second real send", () => {
     expect(push.keys).toHaveLength(1);
   });
 
+  it("negative control: with the claim skipped, the same race calls the provider TWICE (one row still)", async () => {
+    const { store, deps, push } = setup();
+    const unsafe = { ...deps, unsafeSkipClaim: true };
+    await Promise.all([processNotification(unsafe, "n1"), processNotification(unsafe, "n1")]);
+    expect(store.deliveries).toHaveLength(2); // the database's one-row-per-channel rule still holds
+    expect(push.keys).toHaveLength(2); // but nothing stopped the second call
+  });
+
   it("worker died after the provider sent: after the lease runs out, the retry gets 'duplicate', not a second send", async () => {
     const store = new MemoryDeliveryStore(NOON_UTC);
     const log = new MemoryCallLog();
