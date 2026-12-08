@@ -1,0 +1,45 @@
+Phase 2 follow-up proof: job retention, poison outbox rows, dev:reset
+Date: 2026-12-08T17:33Z. Real Postgres (5441) and Redis (6391).
+
+=== Migration 0008
+{"time":"2026-12-08T17:31:04.501Z","level":"info","message":"Migrations finished","applied":["0008_outbox_retry_schedule.sql"],"count":1}
+
+=== dev:reset refuses a non-local database (fake hosted URL, nothing is touched)
+{"time":"2026-12-08T17:31:07.905Z","level":"error","message":"Dev reset refused or failed","name":"DevGuardError","reason":"DATABASE_URL must point to localhost:5441 (Relay's local Docker). Refusing to run."}
+exit code: 1
+
+=== dev:reset refuses a local database on the wrong port
+{"time":"2026-12-08T17:31:10.858Z","level":"error","message":"Dev reset refused or failed","name":"DevGuardError","reason":"DATABASE_URL must point to localhost:5441 (Relay's local Docker). Refusing to run."}
+exit code: 1
+
+=== dev:reset on Relay's local Docker (real run)
+{"time":"2026-12-08T17:31:14.199Z","level":"info","message":"Dev reset finished","rowsRemoved":{"provider_calls":0,"dead_letters":0,"deliveries":0,"outbox":3504,"notifications":3504},"queueJobsRemoved":3504}
+exit code: 0
+
+=== Poison row (scripts/proof-poison-row.ts, maxAttempts = 3 for the proof; default is 20)
+Before: 3 pending rows, poison-1 is the oldest (first in line)
+  poison-1: outbox=pending attempts=0 due_in_ms=0 notification=accepted last_error=-
+  poison-2: outbox=pending attempts=0 due_in_ms=0 notification=accepted last_error=-
+  poison-3: outbox=pending attempts=0 due_in_ms=0 notification=accepted last_error=-
+poll 1: {"claimed":3,"published":0,"retried":1,"gaveUp":0}
+After poll 1
+  poison-1: outbox=pending attempts=1 due_in_ms=961 notification=accepted last_error=Error: Job rejected (simulated poison)
+  poison-2: outbox=pending attempts=0 due_in_ms=0 notification=accepted last_error=-
+  poison-3: outbox=pending attempts=0 due_in_ms=0 notification=accepted last_error=-
+poll 2: {"claimed":2,"published":2,"retried":0,"gaveUp":0}
+After poll 2
+  poison-1: outbox=pending attempts=1 due_in_ms=871 notification=accepted last_error=Error: Job rejected (simulated poison)
+  poison-2: outbox=published attempts=1 due_in_ms=- notification=queued last_error=-
+  poison-3: outbox=published attempts=1 due_in_ms=- notification=queued last_error=-
+poll 3: {"claimed":1,"published":0,"retried":1,"gaveUp":0}
+After poll 3
+  poison-1: outbox=pending attempts=2 due_in_ms=1993 notification=accepted last_error=Error: Job rejected (simulated poison)
+  poison-2: outbox=published attempts=1 due_in_ms=- notification=queued last_error=-
+  poison-3: outbox=published attempts=1 due_in_ms=- notification=queued last_error=-
+poll 4: {"claimed":1,"published":0,"retried":0,"gaveUp":1}
+After poll 4
+  poison-1: outbox=failed attempts=3 due_in_ms=- notification=failed last_error=Error: Job rejected (simulated poison)
+  poison-2: outbox=published attempts=1 due_in_ms=- notification=queued last_error=-
+  poison-3: outbox=published attempts=1 due_in_ms=- notification=queued last_error=-
+Queue: poison job present? false. Job for poison-2 present? true
+Job retention stored on a real job: removeOnComplete={"age":86400,"count":100000} removeOnFail={"age":604800,"count":100000}

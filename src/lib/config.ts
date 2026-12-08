@@ -18,7 +18,19 @@ const seedSchema = databaseSchema.extend({
   RELAY_DEV_API_KEY: z.string().min(32, "RELAY_DEV_API_KEY must be at least 32 characters"),
 });
 
+const outboxRelaySchema = databaseSchema.extend({
+  REDIS_URL: z.string().min(1, "REDIS_URL is required"),
+  // How long to wait between polls when the outbox is empty.
+  OUTBOX_POLL_MS: z.coerce.number().int().min(50).max(60_000).default(500),
+  // Rows claimed per transaction. Bigger = fewer round trips, but longer row locks.
+  OUTBOX_BATCH_SIZE: z.coerce.number().int().min(1).max(1000).default(100),
+  // Publish attempts per row before it is marked failed. With the 60 s retry cap,
+  // 20 attempts means a row keeps trying for roughly 15 minutes of failures.
+  OUTBOX_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(100).default(20),
+});
+
 export type Config = z.infer<typeof apiSchema>;
+export type OutboxRelayConfig = z.infer<typeof outboxRelaySchema>;
 export type DatabaseConfig = z.infer<typeof databaseSchema>;
 export type SeedConfig = z.infer<typeof seedSchema>;
 
@@ -50,6 +62,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
 /** Settings for scripts that only need the database (migrations). Runs the startup guard. */
 export function loadDatabaseConfig(env: NodeJS.ProcessEnv = process.env): DatabaseConfig {
   return parse(databaseSchema, env);
+}
+
+/** Settings for the outbox relay worker. Runs the startup guard. */
+export function loadOutboxRelayConfig(env: NodeJS.ProcessEnv = process.env): OutboxRelayConfig {
+  return parse(outboxRelaySchema, env);
 }
 
 /** Settings for the seed script. Runs the startup guard. */

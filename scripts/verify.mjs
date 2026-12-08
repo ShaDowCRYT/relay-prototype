@@ -19,6 +19,9 @@ const settingsKeys = [
   "POSTGRES_PASSWORD",
   "POSTGRES_DB",
   "RELAY_DEV_API_KEY",
+  "OUTBOX_POLL_MS",
+  "OUTBOX_BATCH_SIZE",
+  "OUTBOX_MAX_ATTEMPTS",
 ];
 
 const sensitiveKeyPattern =

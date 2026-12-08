@@ -22,3 +22,13 @@ The API key is stored as a hash instead of plain text to prevent attackers from 
 
 All checks passed: seven migrations, 1,000 test users seeded, and 33 automated tests passed.
 
+## Phase 2: Accept API and outbox
+
+Phase 2 added the notification API and background worker to Relay. Client apps can now send notifications securely using API keys, while the system validates requests and prevents duplicate submissions using idempotency keys.
+
+The outbox pattern was introduced to ensure notifications are not lost if the worker crashes. It saves the notification and delivery instruction together, allowing unfinished jobs to be processed again after a restart.
+
+The system uses at-least-once delivery with deduplication instead of promising exactly-once delivery. Database rules prevent duplicate deliveries, while failed jobs are delayed and moved aside so they don't block other notifications.
+
+Testing with real PostgreSQL and Redis confirmed that 20 simultaneous requests created only one notification, all 3,000 jobs were eventually published after a worker restart, and 71 automated tests passed.
+

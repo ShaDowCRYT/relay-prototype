@@ -10,7 +10,7 @@ Relay is a notification platform (Part 3, Option 1 of the graduation task). Many
 - The developer writes `DESIGN.md`, `LEARNING-LOG.md`, the diagrams, and the videos. Never write or edit those. You may write `docs/PROTOTYPE.md` and proof files.
 - The developer is a beginner. Explain in simple English. Explain any new term in one line.
 
-**Current phase: Phase 1 (database: migrations and seed). Phase 0 is done.**
+**Current phase: Phase 2 (accept API and outbox relay). Phases 0 and 1 are done.**
 
 ## 2. Ports and names (hard rule)
 
@@ -73,6 +73,9 @@ Layer rules: routes never run SQL. Repositories are the only place SQL runs. Onl
 - `npm run dev` (start the API with `.env`), `npm run build`, `npm run typecheck`, `npm run lint`, `npm test`.
 - `docker compose up -d` (start Postgres and Redis).
 - `npm run db:migrate` (apply new SQL migrations), `npm run db:seed` (demo client + 1,000 users; safe to re-run).
+- `npm run worker:outbox` (outbox relay: moves pending outbox rows onto the BullMQ queue).
+- `npm run dev:reset` (LOCAL ONLY: empties notifications, outbox, deliveries, dead_letters, provider_calls and the queue; keeps the seed; refuses unless localhost:5441 and localhost:6391). Run it before each proof or load test.
+- API auth: `Authorization: Bearer <RELAY_DEV_API_KEY>`. `POST /v1/notifications` needs an `Idempotency-Key` header.
 - `node scripts/verify.mjs` runs everything once at the end of a task.
 
 ## 7. Output format (from docs/WORKFLOW.md)

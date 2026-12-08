@@ -13,8 +13,16 @@ const sql = fs
   .replace(/\s+/g, " ");
 
 describe("schema rules", () => {
-  it("has a partial index on outbox for pending rows only (fast poller)", () => {
-    expect(sql).toContain("CREATE INDEX outbox_pending_created_at_idx ON outbox (created_at) WHERE status = 'pending'");
+  it("has a partial index on outbox for due pending rows only (fast poller, migration 0008)", () => {
+    expect(sql).toContain(
+      "CREATE INDEX outbox_pending_next_attempt_idx ON outbox (next_attempt_at) WHERE status = 'pending'",
+    );
+    // The original created_at index was replaced, not left behind as dead weight.
+    expect(sql).toContain("DROP INDEX outbox_pending_created_at_idx");
+  });
+
+  it("lets an outbox row give up with status 'failed' (poison rows, migration 0008)", () => {
+    expect(sql).toContain("ADD CONSTRAINT outbox_status_check CHECK (status IN ('pending', 'published', 'failed'))");
   });
 
   it("has a partial index on deliveries for pending rows by updated_at (stuck scan)", () => {

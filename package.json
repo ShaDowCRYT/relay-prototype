@@ -13,11 +13,13 @@
     "start": "node --env-file-if-exists=.env dist/index.js",
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
-    "lint": "eslint src tests",
+    "lint": "eslint src tests scripts/*.ts",
     "test": "vitest run",
     "verify": "node scripts/verify.mjs",
     "db:migrate": "tsx --env-file-if-exists=.env src/db/run-migrations.ts",
-    "db:seed": "tsx --env-file-if-exists=.env src/db/run-seed.ts"
+    "db:seed": "tsx --env-file-if-exists=.env src/db/run-seed.ts",
+    "dev:reset": "tsx --env-file-if-exists=.env src/db/run-dev-reset.ts",
+    "worker:outbox": "tsx --env-file-if-exists=.env src/workers/run-outbox-relay.ts"
   },
   "dependencies": {
     "bullmq": "^6.7.10",
