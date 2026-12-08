@@ -81,6 +81,7 @@ Layer rules: routes never run SQL. Repositories are the only place SQL runs. Onl
 - `npm run dev:reset` (LOCAL ONLY: empties notifications, outbox, deliveries, dead_letters, provider_calls, the queue, breakers and provider switches; keeps the seed; refuses unless localhost:5441 and localhost:6391). Run it before each proof or load test.
 - API auth: `Authorization: Bearer <RELAY_DEV_API_KEY>`. `POST /v1/notifications` needs an `Idempotency-Key` header.
 - `tsx --env-file=.env scripts/proof-no-duplicates.ts [--append]` (after `npm run dev:reset`, with no API/workers running): starts the whole system itself, sends 2,000 + 500 repeats, force-kills the relay and a worker, checks the database, writes `docs/proofs/phase-4-no-duplicates.txt`.
+- `... proof-no-duplicates.ts --negative-control` runs the same checks with `UNSAFE_NO_DEDUPE=true` (dev/test only): must report FAIL; writes `docs/proofs/phase-4-negative-control.txt`. Never set `UNSAFE_NO_DEDUPE` anywhere else.
 - `node scripts/verify.mjs` runs everything once at the end of a task.
 
 ## 7. Output format (from docs/WORKFLOW.md)
