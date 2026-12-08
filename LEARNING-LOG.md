@@ -40,3 +40,13 @@ The system uses three protections to prevent duplicate messages. The database al
 
 Testing with real PostgreSQL and Redis confirmed that 1,000 notifications followed user preferences without duplicate delivery records. Even after a worker was force-killed during delivery, all 16 messages that had been sent but not recorded were recognised as duplicates when retried. No extra messages were sent, and all 97 automated tests passed.
 
+## Phase 3b: Retry, circuit breaker, dead letters
+
+Phase 3b improved Relay by adding retries, a circuit breaker, dead letters, and automatic recovery. When a message fails, Relay retries it after gradually increasing delays, with a little random variation (jitter). This prevents repeated failures from overwhelming a provider and stops thousands of messages from retrying at the same time.
+
+The circuit breaker protects Relay and its providers when a service is down. After five consecutive failures, it pauses calls for 10 seconds before allowing one test call. While the breaker is open, messages remain pending and their attempts are not used up because they haven't actually been sent. This gives the provider time to recover without wasting message retries.
+
+Messages that still fail after five attempts are moved to dead letters instead of being discarded. This allows clients to review and retry them later, while keeping each client's messages private. Relay also automatically checks for unfinished work when a worker starts and every minute, so messages aren't lost if the worker crashes.
+
+Real testing showed that all 2,000 notifications were either sent or moved to dead letters, with none stuck or sent twice. When both providers were unavailable, the circuit breakers reduced unnecessary calls, and all 528 waiting deliveries were sent after the providers recovered. All 128 automated tests passed.
+
