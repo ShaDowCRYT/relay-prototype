@@ -3,13 +3,24 @@ import { assertSafeConnectionUrls } from "./startup-guard.js";
 
 // All settings are read and validated here, once, at startup.
 // Nothing else in the app reads process.env directly.
-const configSchema = z.object({
-  PORT: z.coerce.number().int().min(1).max(65535).default(3200),
+
+const databaseSchema = z.object({
   DATABASE_URL: z.string().min(1, "DATABASE_URL is required"),
+});
+
+const apiSchema = databaseSchema.extend({
+  PORT: z.coerce.number().int().min(1).max(65535).default(3200),
   REDIS_URL: z.string().min(1, "REDIS_URL is required"),
 });
 
-export type Config = z.infer<typeof configSchema>;
+const seedSchema = databaseSchema.extend({
+  // Long random value, so the stored hash cannot be guessed back to the key.
+  RELAY_DEV_API_KEY: z.string().min(32, "RELAY_DEV_API_KEY must be at least 32 characters"),
+});
+
+export type Config = z.infer<typeof apiSchema>;
+export type DatabaseConfig = z.infer<typeof databaseSchema>;
+export type SeedConfig = z.infer<typeof seedSchema>;
 
 export class ConfigError extends Error {
   constructor(message: string) {
@@ -18,19 +29,30 @@ export class ConfigError extends Error {
   }
 }
 
-/**
- * Validates settings, then runs the startup guard.
- * Error messages list setting names only, never their values (values can hold secrets).
- */
-export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
-  const result = configSchema.safeParse(env);
+// Error messages list setting names only, never their values (values can hold secrets).
+function parse<T extends z.ZodType>(schema: T, env: NodeJS.ProcessEnv): z.infer<T> {
+  const result = schema.safeParse(env);
   if (!result.success) {
     const problems = result.error.issues
       .map((issue) => `${issue.path.join(".")}: ${issue.message}`)
       .join("; ");
     throw new ConfigError(`Invalid settings. ${problems}`);
   }
-
-  assertSafeConnectionUrls(result.data);
+  assertSafeConnectionUrls(result.data as { DATABASE_URL?: string; REDIS_URL?: string });
   return result.data;
+}
+
+/** Settings for the API server. Runs the startup guard. */
+export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
+  return parse(apiSchema, env);
+}
+
+/** Settings for scripts that only need the database (migrations). Runs the startup guard. */
+export function loadDatabaseConfig(env: NodeJS.ProcessEnv = process.env): DatabaseConfig {
+  return parse(databaseSchema, env);
+}
+
+/** Settings for the seed script. Runs the startup guard. */
+export function loadSeedConfig(env: NodeJS.ProcessEnv = process.env): SeedConfig {
+  return parse(seedSchema, env);
 }
