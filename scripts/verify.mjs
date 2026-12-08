@@ -36,6 +36,9 @@ const settingsKeys = [
   "BREAKER_OPEN_MS",
   "RECOVERY_STUCK_MS",
   "RECOVERY_INTERVAL_MS",
+  "BREAKER_REDIS_TIMEOUT_MS",
+  "BREAKER_UNAVAILABLE_RETRY_MS",
+  "NODE_ENV",
 ];
 
 const sensitiveKeyPattern =

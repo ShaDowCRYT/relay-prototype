@@ -16,7 +16,7 @@ import { PROVIDERS } from "../src/adapters/fake-provider.js";
 import { setProviderDown } from "../src/adapters/fake-provider-switch.js";
 import { createPool } from "../src/db/pool.js";
 import { hashApiKey } from "../src/lib/api-key.js";
-import { loadConfig, loadDeliveryWorkerConfig, loadSeedConfig } from "../src/lib/config.js";
+import { fakeProviderSwitchAllowed, loadConfig, loadDeliveryWorkerConfig, loadNodeEnv, loadSeedConfig } from "../src/lib/config.js";
 import { RedisBreakerStore } from "../src/lib/redis-breaker-store.js";
 import { DELIVERY_JOB, DELIVERY_QUEUE, JOB_RETENTION } from "../src/workers/delivery-queue.js";
 
@@ -168,6 +168,11 @@ async function checkAll() {
 }
 
 async function provider(target: string, state: string) {
+  // Same rule as the worker: the switch is a drill tool, only for development or test.
+  const env = loadNodeEnv();
+  if (!fakeProviderSwitchAllowed(env)) {
+    throw new Error(`The fake provider switch only works with NODE_ENV=development or test (it is ${env}).`);
+  }
   const names = target === "all" ? [...PROVIDERS] : [target];
   await withRedis(async (redis) => {
     for (const name of names) await setProviderDown(redis, name, state === "down");
