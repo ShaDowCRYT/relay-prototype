@@ -47,6 +47,20 @@ const deliveryWorkerSchema = databaseSchema
     FAKE_FAIL_RATE: rate.default(0.3),
     FAKE_TIMEOUT_RATE: rate.default(0.05),
     FAKE_LATENCY_MS: z.coerce.number().int().min(0).max(10_000).default(100),
+    // Retry: total attempts per delivery, and the backoff waits between them (~1s, 2s, 4s, 8s).
+    RETRY_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(20).default(5),
+    RETRY_BASE_MS: z.coerce.number().int().min(1).max(60_000).default(1000),
+    RETRY_MAX_DELAY_MS: z.coerce.number().int().min(1).max(600_000).default(30_000),
+    RETRY_JITTER_RATIO: rate.default(0.2),
+    // Circuit breaker: failures in a row that open it, and how long it stays open.
+    BREAKER_FAILURE_THRESHOLD: z.coerce.number().int().min(1).max(1000).default(5),
+    BREAKER_OPEN_MS: z.coerce.number().int().min(500).max(600_000).default(10_000),
+    // Recovery: a pending delivery this overdue (with no live claim) gets a fresh job.
+    RECOVERY_STUCK_MS: z.coerce.number().int().min(5000).max(3_600_000).default(60_000),
+    RECOVERY_INTERVAL_MS: z.coerce.number().int().min(5000).max(3_600_000).default(60_000),
+    // Outbox drain during recovery uses the relay's settings.
+    OUTBOX_BATCH_SIZE: z.coerce.number().int().min(1).max(1000).default(100),
+    OUTBOX_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(100).default(20),
   })
   .refine((c) => c.DELIVERY_LEASE_MS > c.DELIVERY_SEND_TIMEOUT_MS * 2, {
     message: "DELIVERY_LEASE_MS must be more than twice DELIVERY_SEND_TIMEOUT_MS",

@@ -10,8 +10,13 @@ export const DELIVERY_JOB = "deliver-notification";
 export const deliveryJobSchema = z.object({ notificationId: z.uuid() }).strict();
 export type DeliveryJob = z.infer<typeof deliveryJobSchema>;
 
+export type PublishOptions = {
+  /** Defaults to the notification id. Pass a new one to force a fresh job (retry, recovery). */
+  jobId?: string;
+};
+
 export interface DeliveryPublisher {
-  publish(job: DeliveryJob): Promise<void>;
+  publish(job: DeliveryJob, options?: PublishOptions): Promise<void>;
 }
 
 // If Redis is down, fail this publish quickly instead of waiting forever,
@@ -40,12 +45,12 @@ export class BullMqDeliveryPublisher implements DeliveryPublisher {
     this.queue = new Queue(DELIVERY_QUEUE, { connection: this.connection });
   }
 
-  async publish(job: DeliveryJob): Promise<void> {
+  async publish(job: DeliveryJob, options: PublishOptions = {}): Promise<void> {
     const data = deliveryJobSchema.parse(job);
     // jobId = notification id: if the same notification is published twice (for example
     // after a crash), BullMQ ignores the second add while the first job is still kept.
     await withTimeout(
-      this.queue.add(DELIVERY_JOB, data, { jobId: data.notificationId, ...JOB_RETENTION }),
+      this.queue.add(DELIVERY_JOB, data, { jobId: options.jobId ?? data.notificationId, ...JOB_RETENTION }),
       PUBLISH_TIMEOUT_MS,
       "Publishing delivery job",
     );

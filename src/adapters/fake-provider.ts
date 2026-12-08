@@ -41,6 +41,8 @@ export type FakeProviderOptions = {
   latencyMs: number;
   /** How long a "hang" lasts. Must be longer than the caller's timeout. */
   hangMs?: number;
+  /** When this says true, the provider is fully down: every call fails. Used by drills. */
+  isDown?: () => Promise<boolean>;
   random?: () => number;
   wait?: (ms: number) => Promise<unknown>;
 };
@@ -53,14 +55,21 @@ export class FakeProvider implements ChannelAdapter {
   constructor(options: FakeProviderOptions) {
     this.channel = options.channel;
     this.provider = options.provider;
-    this.options = { hangMs: 10_000, random: Math.random, wait: sleep, ...options };
+    this.options = { hangMs: 10_000, random: Math.random, wait: sleep, isDown: async () => false, ...options };
   }
 
   async send(message: ChannelMessage, idempotencyKey: string): Promise<SendResult> {
-    const { log, random, wait, failRate, timeoutRate, hangMs } = this.options;
+    const { log, random, wait, failRate, timeoutRate, hangMs, isDown } = this.options;
     // Relay always uses the delivery id as the idempotency key, so the call log can
     // link each call back to its delivery row.
     const call = { deliveryId: idempotencyKey, provider: this.provider, idempotencyKey };
+
+    // A provider that is down answers nothing useful, not even "duplicate".
+    if (await isDown()) {
+      await log.record({ ...call, outcome: "failure", providerMessageId: null });
+      await wait(this.latency());
+      throw new ProviderError(this.provider, "service unavailable (provider is down)");
+    }
 
     // Like a real provider: a key it has already sent for is answered with the
     // original message id, and nothing is sent again.
@@ -103,6 +112,9 @@ export class FakeProvider implements ChannelAdapter {
     return Math.round(this.options.latencyMs * (0.5 + this.options.random()));
   }
 }
+
+/** Every provider name Relay has. /health shows a circuit breaker for each. */
+export const PROVIDERS = ["fake-push", "fake-email"] as const;
 
 export function createFakePush(options: Omit<FakeProviderOptions, "channel" | "provider">): FakeProvider {
   return new FakeProvider({ ...options, channel: "push", provider: "fake-push" });
