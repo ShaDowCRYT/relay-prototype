@@ -18,6 +18,7 @@ const settingsKeys = [
   "POSTGRES_USER",
   "POSTGRES_PASSWORD",
   "POSTGRES_DB",
+  "RELAY_DEV_API_KEY",
 ];
 
 const sensitiveKeyPattern =
