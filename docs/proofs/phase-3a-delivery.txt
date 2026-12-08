@@ -1,0 +1,93 @@
+Phase 3a proof: delivery worker, Strategy, Adapter (FakePush + FakeEmail), dedupe claim
+Date: 2026-12-08T18:21Z. Real API, Postgres (5441), Redis (6391). Parts A and B each start from npm run dev:reset (A2 continues from A1).
+Scripts: scripts/proof-accept-outbox.ts (send), scripts/proof-delivery.ts (checks). Run outside Lagos quiet hours (about 19:21 Lagos), so nothing is deferred.
+Phase 3a has no retries: a failed or timed-out send is marked 'failed' with its error (retries come in Phase 3b).
+
+### Part A1 - 1,000 notifications through the whole pipeline, FAKE_FAIL_RATE=0.3, FAKE_TIMEOUT_RATE=0.05
+PASS  all 1000 requests returned 202  ({"202":1000})
+counts: notifications 1000, outbox 1000, outbox pending 75, published 925
+Queue idle after 21 s.
+notifications 1000, delivery rows 1760, provider calls 1760
+PASS  no duplicate delivery rows: one per (notification, channel)  (rows 1760, distinct 1760)
+PASS  delivery rows match the channels each user's preferences allow  (expected 1760)
+notification statuses: delivered 465, failed 168, no_channels 20, partially_delivered 347
+PASS  every notification reached a final status  (unfinished 0)
+PASS  users with every channel off got no_channels and no deliveries  (no_channels 20, expected 20)
+deliveries: sent 1145, failed 615, pending 0
+PASS  no delivery stuck in pending
+provider calls by outcome: failure 547, success 1145, timeout 68
+PASS  no delivery was ever really sent twice (max successful provider sends per delivery = 1)  (max 1)
+PASS  every 'sent' delivery has exactly one successful provider send  (bad 0)
+PASS  every 'failed' delivery has zero successful provider sends  (bad 0)
+PASS  every 'sent' delivery stores the provider's real message id  (mismatch 0)
+deliveries the provider answered 'duplicate' (a repeat call was refused): 0
+PASS  each of those is 'sent' with exactly one real send  (0 of 0)
+
+### Part A2 - re-publish 300 finished notifications with NEW job ids (BullMQ jobId filter cannot help)
+before: delivery rows 1760, successful provider sends 1145, provider calls 1760
+Re-published 300 already-processed notifications with new job ids.
+Queue idle after 0 s.
+after:  delivery rows 1760, successful provider sends 1145, provider calls 1760
+PASS  re-published jobs created no new delivery rows
+PASS  re-published jobs caused no new real sends
+PASS  re-published jobs did not even call a provider (rows were already final)
+jobs finished by the worker for the re-published ids: 300
+notifications 1000, delivery rows 1760, provider calls 1760
+PASS  no duplicate delivery rows: one per (notification, channel)  (rows 1760, distinct 1760)
+PASS  delivery rows match the channels each user's preferences allow  (expected 1760)
+notification statuses: delivered 465, failed 168, no_channels 20, partially_delivered 347
+PASS  every notification reached a final status  (unfinished 0)
+PASS  users with every channel off got no_channels and no deliveries  (no_channels 20, expected 20)
+deliveries: sent 1145, failed 615, pending 0
+PASS  no delivery stuck in pending
+provider calls by outcome: failure 547, success 1145, timeout 68
+PASS  no delivery was ever really sent twice (max successful provider sends per delivery = 1)  (max 1)
+PASS  every 'sent' delivery has exactly one successful provider send  (bad 0)
+PASS  every 'failed' delivery has zero successful provider sends  (bad 0)
+PASS  every 'sent' delivery stores the provider's real message id  (mismatch 0)
+deliveries the provider answered 'duplicate' (a repeat call was refused): 0
+PASS  each of those is 'sent' with exactly one real send  (0 of 0)
+RESULT: PASS
+
+### Part B1 - 2,000 notifications accepted and queued, NO delivery worker running
+PASS  all 2000 requests returned 202  ({"202":2000})
+PASS  every notification has exactly one outbox row
+RESULT: PASS
+(relay published all 2,000 delivery jobs; no delivery worker was running yet)
+
+### Part B2 - worker A (concurrency 20, provider answer takes 150-450 ms) force-killed after ~4 s (taskkill /F)
+jobs worker A finished before the kill: 178
+deliveries: sent 209, failed 115, pending 27 (claimed by a worker: 27)
+provider SENT but worker never saved it (the crash window): 16
+
+### Part B3 - worker B started; it also picks up worker A's stalled jobs once their 30 s lock runs out
+Queue idle after 58 s.
+jobs worker B finished: 1822
+channel outcomes in worker B: sent_duplicate 16, already_done 11
+notifications 2000, delivery rows 3520, provider calls 3547
+PASS  no duplicate delivery rows: one per (notification, channel)  (rows 3520, distinct 3520)
+PASS  delivery rows match the channels each user's preferences allow  (expected 3520)
+notification statuses: delivered 938, failed 326, no_channels 40, partially_delivered 696
+PASS  every notification reached a final status  (unfinished 0)
+PASS  users with every channel off got no_channels and no deliveries  (no_channels 40, expected 40)
+deliveries: sent 2317, failed 1203, pending 0
+PASS  no delivery stuck in pending
+provider calls by outcome: duplicate 16, failure 1043, success 2317, timeout 171
+PASS  no delivery was ever really sent twice (max successful provider sends per delivery = 1)  (max 1)
+PASS  every 'sent' delivery has exactly one successful provider send  (bad 0)
+PASS  every 'failed' delivery has zero successful provider sends  (bad 0)
+PASS  every 'sent' delivery stores the provider's real message id  (mismatch 0)
+deliveries the provider answered 'duplicate' (a repeat call was refused): 16
+PASS  each of those is 'sent' with exactly one real send  (16 of 16)
+RESULT: PASS
+
+### Reading Part B
+- 16 deliveries were in the crash window: the provider had sent, but worker A died before saving 'sent'.
+- Worker B re-ran those jobs. Its claim succeeded (A's lease had run out), it called the provider again with the SAME
+  idempotency key (the delivery id), and the provider answered 'duplicate' with the original message id: 16 duplicate calls,
+  16 deliveries saved as sent, still exactly one real send each.
+- Provider calls (3,547) are more than deliveries (3,520): at-least-once CALLS, but at most one real send per delivery.
+
+### Logs
+Delivery job attempts logged (Delivery job started): 3320
+Secret scan of all API, relay and worker logs (API key, DATABASE_URL): none found
