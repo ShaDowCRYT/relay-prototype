@@ -15,7 +15,9 @@
     "typecheck": "tsc --noEmit",
     "lint": "eslint src tests",
     "test": "vitest run",
-    "verify": "node scripts/verify.mjs"
+    "verify": "node scripts/verify.mjs",
+    "db:migrate": "tsx --env-file-if-exists=.env src/db/run-migrations.ts",
+    "db:seed": "tsx --env-file-if-exists=.env src/db/run-seed.ts"
   },
   "dependencies": {
     "bullmq": "^6.7.10",
