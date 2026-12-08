@@ -38,15 +38,23 @@ export type DeliveryRow = {
   status: "pending" | "sent" | "failed" | "dead";
   /** Attempts already finished (sent, failed and retried, or dead). */
   attempts: number;
-  nextAttemptAt: Date;
 };
+
+/**
+ * claimed: we hold the lease and may send.
+ * not_due: its next try (retry or breaker wait) has not come yet.
+ * held:    another worker holds a live claim.
+ * Decided by the database's own clock, never the worker's: comparing a database time
+ * with a worker time made brand-new rows look "not due" whenever the clocks differed.
+ */
+export type ClaimResult = "claimed" | "not_due" | "held";
 
 export interface DeliveryStore {
   loadContext(notificationId: string): Promise<DeliveryContext | null>;
   /** Creates the (notification, channel) row if missing, and returns it. Never makes a second one. */
   ensureDelivery(notificationId: string, channel: Channel): Promise<DeliveryRow>;
-  /** Takes the lease if the row is pending, due, and nobody holds a live claim. True if we got it. */
-  claim(deliveryId: string, leaseMs: number): Promise<boolean>;
+  /** Takes the lease if the row is pending, due, and nobody holds a live claim. */
+  claim(deliveryId: string, leaseMs: number): Promise<ClaimResult>;
   markSent(deliveryId: string, providerMessageId: string): Promise<void>;
   /** Counts the failed attempt, keeps the row pending, frees the claim, and sets the next try. */
   scheduleRetry(deliveryId: string, reason: string, delayMs: number): Promise<void>;
@@ -79,6 +87,7 @@ export type ChannelOutcome =
   | "retry_scheduled"
   | "dead"
   | "breaker_open"
+  | "breaker_unavailable"
   | "not_due"
   | "already_done"
   | "claimed_elsewhere";
@@ -106,21 +115,22 @@ async function deliverChannel(
   context: DeliveryContext,
   channel: Channel,
   adapter: ChannelAdapter,
-  now: Date,
 ): Promise<ChannelOutcome> {
   const { store } = deps;
   const row = await store.ensureDelivery(context.notificationId, channel);
   if (row.status !== "pending") return "already_done";
-  if (row.nextAttemptAt > now) return "not_due";
-  if (!(await store.claim(row.id, deps.leaseMs))) return "claimed_elsewhere";
+  const claim = await store.claim(row.id, deps.leaseMs);
+  if (claim === "not_due") return "not_due";
+  if (claim === "held") return "claimed_elsewhere";
 
   // PATTERN: Circuit breaker. While open, do not call the provider at all: keep the
   // delivery pending and come back after the wait. This does not use up an attempt.
+  // If the breaker cannot even be read (Redis down) it fails closed the same way.
   const breaker = deps.breakers.get(adapter.provider);
   const gate = breaker ? await breaker.acquire() : ({ allowed: true, probe: false } as const);
   if (!gate.allowed) {
     await store.deferForBreaker(row.id, gate.retryAt);
-    return "breaker_open";
+    return gate.state === "unavailable" ? "breaker_unavailable" : "breaker_open";
   }
 
   const message: ChannelMessage = { userId: context.userId, ...context.payload };
@@ -169,7 +179,7 @@ export async function processNotification(deps: DeliveryDeps, notificationId: st
     plan.sendNow.map(async (channel) => {
       const adapter = deps.adapters.get(channel);
       if (!adapter) throw new Error(`No adapter for ${channel}`);
-      return [channel, await deliverChannel(deps, context, channel, adapter, now)] as const;
+      return [channel, await deliverChannel(deps, context, channel, adapter)] as const;
     }),
   );
 

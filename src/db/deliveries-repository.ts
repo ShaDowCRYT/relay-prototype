@@ -2,7 +2,7 @@ import type pg from "pg";
 import type { ProviderCallLog, ProviderCallOutcome } from "../adapters/fake-provider.js";
 import type { Channel } from "../domain/channel-strategy.js";
 import type { NotificationPayload, NotificationStatus } from "../domain/notifications.js";
-import type { DeliveryContext, DeliveryRow, DeliveryStore } from "../workers/delivery-processor.js";
+import type { ClaimResult, DeliveryContext, DeliveryRow, DeliveryStore } from "../workers/delivery-processor.js";
 import type { StuckDeliveryFinder } from "../workers/recovery.js";
 import { withTransaction } from "./transaction.js";
 
@@ -58,19 +58,20 @@ export class PgDeliveryStore implements DeliveryStore, StuckDeliveryFinder {
        ON CONFLICT (notification_id, channel) DO NOTHING`,
       [notificationId, channel],
     );
-    const { rows } = await this.pool.query<{ id: string; status: DeliveryRow["status"]; attempts: number; next_attempt_at: Date }>(
-      "SELECT id, status, attempts, next_attempt_at FROM deliveries WHERE notification_id = $1 AND channel = $2",
+    const { rows } = await this.pool.query<DeliveryRow>(
+      "SELECT id, status, attempts FROM deliveries WHERE notification_id = $1 AND channel = $2",
       [notificationId, channel],
     );
     const row = rows[0];
     if (!row) throw new Error("Delivery row missing right after insert");
-    return { id: row.id, status: row.status, attempts: row.attempts, nextAttemptAt: row.next_attempt_at };
+    return row;
   }
 
-  async claim(deliveryId: string, leaseMs: number): Promise<boolean> {
+  async claim(deliveryId: string, leaseMs: number): Promise<ClaimResult> {
     // One atomic UPDATE: of two workers racing for the same row, only one changes it.
     // Only due rows (next_attempt_at reached) can be claimed. A claim older than its
-    // lease (its worker died) can be taken over.
+    // lease (its worker died) can be taken over. "Due" uses Postgres's now(), the same
+    // clock that wrote next_attempt_at, so clock differences can never matter.
     const { rowCount } = await this.pool.query(
       `UPDATE deliveries
        SET claimed_until = now() + make_interval(secs => $2::double precision / 1000), updated_at = now()
@@ -78,7 +79,13 @@ export class PgDeliveryStore implements DeliveryStore, StuckDeliveryFinder {
          AND (claimed_until IS NULL OR claimed_until < now())`,
       [deliveryId, leaseMs],
     );
-    return rowCount === 1;
+    if (rowCount === 1) return "claimed";
+    // Not claimed: only say why (for logs and scheduling); the decision is already made.
+    const { rows } = await this.pool.query<{ waiting: boolean }>(
+      "SELECT next_attempt_at > now() AS waiting FROM deliveries WHERE id = $1",
+      [deliveryId],
+    );
+    return rows[0]?.waiting ? "not_due" : "held";
   }
 
   async markSent(deliveryId: string, providerMessageId: string): Promise<void> {
