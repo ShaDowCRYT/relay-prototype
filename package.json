@@ -19,6 +19,7 @@
     "db:migrate": "tsx --env-file-if-exists=.env src/db/run-migrations.ts",
     "db:seed": "tsx --env-file-if-exists=.env src/db/run-seed.ts",
     "dev:reset": "tsx --env-file-if-exists=.env src/db/run-dev-reset.ts",
+    "worker:delivery": "tsx --env-file-if-exists=.env src/workers/run-delivery-worker.ts",
     "worker:outbox": "tsx --env-file-if-exists=.env src/workers/run-outbox-relay.ts"
   },
   "dependencies": {

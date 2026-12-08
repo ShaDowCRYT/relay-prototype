@@ -29,7 +29,36 @@ const outboxRelaySchema = databaseSchema.extend({
   OUTBOX_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(100).default(20),
 });
 
+// BullMQ's job lock (30 s by default). A dead worker's job is re-run only after this.
+export const BULLMQ_LOCK_MS = 30_000;
+
+const rate = z.coerce.number().min(0).max(1);
+
+const deliveryWorkerSchema = databaseSchema
+  .extend({
+    REDIS_URL: z.string().min(1, "REDIS_URL is required"),
+    DELIVERY_CONCURRENCY: z.coerce.number().int().min(1).max(100).default(10),
+    // Give up on one provider call after this long (then the delivery is marked failed).
+    DELIVERY_SEND_TIMEOUT_MS: z.coerce.number().int().min(100).max(60_000).default(2000),
+    // How long a worker's claim on a delivery lasts. Must be longer than a send
+    // (so a slow send is not taken over) and shorter than BullMQ's job lock (so when a
+    // dead worker's job is re-run, its old claim has already run out).
+    DELIVERY_LEASE_MS: z.coerce.number().int().min(1000).max(BULLMQ_LOCK_MS - 1000).default(15_000),
+    FAKE_FAIL_RATE: rate.default(0.3),
+    FAKE_TIMEOUT_RATE: rate.default(0.05),
+    FAKE_LATENCY_MS: z.coerce.number().int().min(0).max(10_000).default(100),
+  })
+  .refine((c) => c.DELIVERY_LEASE_MS > c.DELIVERY_SEND_TIMEOUT_MS * 2, {
+    message: "DELIVERY_LEASE_MS must be more than twice DELIVERY_SEND_TIMEOUT_MS",
+    path: ["DELIVERY_LEASE_MS"],
+  })
+  .refine((c) => c.FAKE_FAIL_RATE + c.FAKE_TIMEOUT_RATE <= 1, {
+    message: "FAKE_FAIL_RATE + FAKE_TIMEOUT_RATE must be at most 1",
+    path: ["FAKE_FAIL_RATE"],
+  });
+
 export type Config = z.infer<typeof apiSchema>;
+export type DeliveryWorkerConfig = z.infer<typeof deliveryWorkerSchema>;
 export type OutboxRelayConfig = z.infer<typeof outboxRelaySchema>;
 export type DatabaseConfig = z.infer<typeof databaseSchema>;
 export type SeedConfig = z.infer<typeof seedSchema>;
@@ -67,6 +96,11 @@ export function loadDatabaseConfig(env: NodeJS.ProcessEnv = process.env): Databa
 /** Settings for the outbox relay worker. Runs the startup guard. */
 export function loadOutboxRelayConfig(env: NodeJS.ProcessEnv = process.env): OutboxRelayConfig {
   return parse(outboxRelaySchema, env);
+}
+
+/** Settings for the delivery worker. Runs the startup guard. */
+export function loadDeliveryWorkerConfig(env: NodeJS.ProcessEnv = process.env): DeliveryWorkerConfig {
+  return parse(deliveryWorkerSchema, env);
 }
 
 /** Settings for the seed script. Runs the startup guard. */
