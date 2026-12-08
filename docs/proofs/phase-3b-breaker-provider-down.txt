@@ -1,0 +1,76 @@
+Phase 3b proof (b): provider fully down -> circuit breaker opens, calls stop, nothing lost, recovery
+Date: 2026-12-08T19:10Z. Real API (3200), Postgres (5441), Redis (6391). Scripts: scripts/proof-accept-outbox.ts, scripts/proof-delivery.ts.
+Breaker: opens after 5 failures in a row, stays open 10 s, then lets ONE test call through (half-open).
+
+### Proof (b) - provider fully down: both fake providers switched OFF (Redis switch, worker keeps running with FAKE_FAIL_RATE=0)
+fake-push, fake-email is now DOWN.
+PASS  all 300 requests returned 202  ({"202":300})
+--- providers DOWN: watch for 45 s
+t=  0s  calls push=8 email=11  breakers fake-push=open fake-email=open  deliveries sent=0 dead=0 pending=528
+t=  3s  calls push=9 email=12  breakers fake-push=open fake-email=half_open  deliveries sent=0 dead=0 pending=528
+t=  6s  calls push=9 email=12  breakers fake-push=open fake-email=open  deliveries sent=0 dead=0 pending=528
+t=  9s  calls push=9 email=12  breakers fake-push=open fake-email=open  deliveries sent=0 dead=0 pending=528
+t= 12s  calls push=9 email=12  breakers fake-push=open fake-email=open  deliveries sent=0 dead=0 pending=528
+t= 15s  calls push=10 email=13  breakers fake-push=open fake-email=open  deliveries sent=0 dead=0 pending=528
+t= 18s  calls push=10 email=13  breakers fake-push=open fake-email=open  deliveries sent=0 dead=0 pending=528
+t= 21s  calls push=10 email=13  breakers fake-push=open fake-email=open  deliveries sent=0 dead=0 pending=528
+t= 24s  calls push=11 email=14  breakers fake-push=open fake-email=open  deliveries sent=0 dead=0 pending=528
+t= 27s  calls push=11 email=14  breakers fake-push=open fake-email=open  deliveries sent=0 dead=0 pending=528
+t= 30s  calls push=11 email=14  breakers fake-push=open fake-email=open  deliveries sent=0 dead=0 pending=528
+t= 33s  calls push=11 email=14  breakers fake-push=open fake-email=open  deliveries sent=0 dead=0 pending=528
+t= 36s  calls push=12 email=15  breakers fake-push=open fake-email=open  deliveries sent=0 dead=0 pending=528
+t= 39s  calls push=12 email=15  breakers fake-push=open fake-email=open  deliveries sent=0 dead=0 pending=528
+t= 42s  calls push=12 email=15  breakers fake-push=open fake-email=open  deliveries sent=0 dead=0 pending=528
+t= 45s  calls push=13 email=16  breakers fake-push=open fake-email=open  deliveries sent=0 dead=0 pending=528
+fake-push, fake-email is now UP.
+--- providers UP again: watch until done
+t=  0s  calls push=277 email=280  breakers fake-push=closed fake-email=closed  deliveries sent=528 dead=0 pending=0
+t=  3s  calls push=277 email=280  breakers fake-push=closed fake-email=closed  deliveries sent=528 dead=0 pending=0
+t=  6s  calls push=277 email=280  breakers fake-push=closed fake-email=closed  deliveries sent=528 dead=0 pending=0
+t=  9s  calls push=277 email=280  breakers fake-push=closed fake-email=closed  deliveries sent=528 dead=0 pending=0
+t= 12s  calls push=277 email=280  breakers fake-push=closed fake-email=closed  deliveries sent=528 dead=0 pending=0
+t= 15s  calls push=277 email=280  breakers fake-push=closed fake-email=closed  deliveries sent=528 dead=0 pending=0
+t= 18s  calls push=277 email=280  breakers fake-push=closed fake-email=closed  deliveries sent=528 dead=0 pending=0
+t= 21s  calls push=277 email=280  breakers fake-push=closed fake-email=closed  deliveries sent=528 dead=0 pending=0
+t= 24s  calls push=277 email=280  breakers fake-push=closed fake-email=closed  deliveries sent=528 dead=0 pending=0
+t= 27s  calls push=277 email=280  breakers fake-push=closed fake-email=closed  deliveries sent=528 dead=0 pending=0
+t= 30s  calls push=277 email=280  breakers fake-push=closed fake-email=closed  deliveries sent=528 dead=0 pending=0
+Queue idle after 0 s.
+notifications 300, delivery rows 528, provider calls 557
+PASS  no duplicate delivery rows: one per (notification, channel)  (rows 528, distinct 528)
+PASS  delivery rows match the channels each user's preferences allow  (expected 528)
+notification statuses: delivered 294, no_channels 6
+PASS  every notification reached a final status  (unfinished 0)
+PASS  users with every channel off got no_channels and no deliveries  (no_channels 6, expected 6)
+deliveries: sent 528, dead 0, pending 0
+PASS  every delivery ended sent or dead; none stuck pending  (pending 0, other 0)
+provider calls by outcome: failure 29, success 528
+PASS  no delivery was ever really sent twice (max successful provider sends per delivery = 1)  (max 1)
+PASS  every 'sent' delivery has exactly one successful provider send  (bad 0)
+PASS  every 'sent' delivery stores the provider's real message id  (mismatch 0)
+sent only after one or more retries: 29
+PASS  every 'dead' delivery has zero successful sends  (bad 0)
+PASS  every 'dead' delivery used all 5 attempts  (bad 0)
+PASS  every 'dead' delivery has exactly one open dead letter, and no other row has one  (dead without letter 0, letter without dead 0)
+deliveries the provider answered 'duplicate' (a repeat call was refused): 0
+PASS  each of those is 'sent' with exactly one real send  (0 of 0)
+RESULT: PASS
+
+### Reading it
+- While both providers were down for 45 s, provider calls grew by only ~1 call per provider every ~10 s
+  (push 8 -> 13, email 11 -> 16): those are the half-open test calls. Everything else waited, pending,
+  without using up attempts (a breaker wait is not an attempt).
+- After the providers came back, the next test call succeeded, both breakers closed, and all 528 deliveries
+  were sent: 0 dead, 0 lost, 0 sent twice.
+
+### GET /health shows breaker state (real API reading the real Redis breakers)
+before:
+{"status":"ok","database":"ok","breakers":{"fake-push":{"state":"closed","failuresInARow":1,"openUntil":null},"fake-email":{"state":"closed","failuresInARow":0,"openUntil":null}}}
+fake-push is now DOWN.
+PASS  all 20 requests returned 202  ({"202":20})
+push down, after 20 notifications:
+{"status":"ok","database":"ok","breakers":{"fake-push":{"state":"open","failuresInARow":1,"openUntil":"2026-12-08T19:11:32.330Z"},"fake-email":{"state":"closed","failuresInARow":0,"openUntil":null}}}
+fake-push is now UP.
+push back up, after the next test call:
+{"status":"ok","database":"ok","breakers":{"fake-push":{"state":"closed","failuresInARow":0,"openUntil":null},"fake-email":{"state":"closed","failuresInARow":0,"openUntil":null}}}
+Secret scan of every API, relay and worker log from these runs (API key, DATABASE_URL): none found

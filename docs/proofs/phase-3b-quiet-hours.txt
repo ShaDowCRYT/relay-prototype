@@ -1,0 +1,19 @@
+Phase 3b proof (d): quiet hours, for real, against real Redis
+Date: 2026-12-08T19:10Z. Real API (3200), Postgres (5441), Redis (6391). Scripts: scripts/proof-accept-outbox.ts, scripts/proof-delivery.ts.
+Test user user-0007 was given a quiet window of 'this minute + 2 minutes' in UTC; its seeded preferences were restored afterwards.
+
+### Proof (d) - quiet hours for real (real Redis delayed job). Test user user-0007, quiet window = this minute + 2 minutes, UTC
+user-0007: quiet hours 19:04-19:06 UTC (time zone UTC). Now 19:04:09 UTC.
+notification accepted at 19:04:09 UTC
+email sent at 19:04:10 UTC, push sent at 19:06:11 UTC, quiet hours ended 19:06:00 UTC
+PASS  email was sent right away (within 10 s), during quiet hours
+PASS  the job waited in BullMQ's delayed set in real Redis
+PASS  no push delivery existed before quiet hours ended
+PASS  push was sent only after quiet hours ended  (19:06:11 >= 19:06:00)
+PASS  push was sent within 15 s of quiet hours ending
+PASS  notification ended delivered  (delivered)
+RESULT: PASS
+--- restoring user-0007's seeded preferences
+"message":"Seed finished"
+
+Secret scan of every API, relay and worker log from these runs (API key, DATABASE_URL): none found

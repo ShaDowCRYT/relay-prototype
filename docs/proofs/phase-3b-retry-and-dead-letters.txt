@@ -1,0 +1,75 @@
+Phase 3b proof (a) + (c): retry with backoff and jitter, dead letters, dead letter retry
+Date: 2026-12-08T19:10Z. Real API (3200), Postgres (5441), Redis (6391). Scripts: scripts/proof-accept-outbox.ts, scripts/proof-delivery.ts.
+
+### Proof (a) - FAKE_FAIL_RATE=0.3, FAKE_TIMEOUT_RATE=0.05, 2,000 notifications; retries 5 attempts (~1s,2s,4s,8s + jitter); breaker opens after 5 failures in a row for 10 s
+--- Phase 2 accept checks (earlier proof, re-run on this code)
+PASS  first request returns 202  (status 202)
+PASS  repeat with same key returns the same id
+PASS  repeat is marked Idempotent-Replayed
+PASS  20 racing requests with one key all get 202
+PASS  20 racing requests with one key get ONE id  (distinct ids 1)
+PASS  same key with a different body returns 422  (status 422)
+PASS  wrong API key returns 401
+PASS  missing Idempotency-Key returns 400
+PASS  database: key "same" has 1 notification and 1 outbox row  (notifications 1, outbox 1)
+PASS  database: key "race" has 1 notification and 1 outbox row  (notifications 1, outbox 1)
+RESULT: PASS
+--- 2,000 notifications
+PASS  all 2000 requests returned 202  ({"202":2000})
+PASS  every notification has exactly one outbox row
+RESULT: PASS
+Queue idle after 114 s.
+notifications 2002, delivery rows 3522, provider calls 5365
+PASS  no duplicate delivery rows: one per (notification, channel)  (rows 3522, distinct 3522)
+PASS  delivery rows match the channels each user's preferences allow  (expected 3522)
+notification statuses: delivered 1942, no_channels 40, partially_delivered 20
+PASS  every notification reached a final status  (unfinished 0)
+PASS  users with every channel off got no_channels and no deliveries  (no_channels 40, expected 40)
+deliveries: sent 3502, dead 20, pending 0
+PASS  every delivery ended sent or dead; none stuck pending  (pending 0, other 0)
+provider calls by outcome: failure 1614, success 3502, timeout 249
+PASS  no delivery was ever really sent twice (max successful provider sends per delivery = 1)  (max 1)
+PASS  every 'sent' delivery has exactly one successful provider send  (bad 0)
+PASS  every 'sent' delivery stores the provider's real message id  (mismatch 0)
+sent only after one or more retries: 1182
+PASS  every 'dead' delivery has zero successful sends  (bad 0)
+PASS  every 'dead' delivery used all 5 attempts  (bad 0)
+PASS  every 'dead' delivery has exactly one open dead letter, and no other row has one  (dead without letter 0, letter without dead 0)
+deliveries the provider answered 'duplicate' (a repeat call was refused): 0
+PASS  each of those is 'sent' with exactly one real send  (0 of 0)
+RESULT: PASS
+deferred because a breaker was open: 2609 channel runs
+retries scheduled: 1843, deliveries dead after 5 attempts: 20
+
+--- Phase 3a re-publish check (earlier proof, re-run): 300 finished notifications with NEW job ids
+Re-published 300 already-processed notifications with new job ids.
+Queue idle after 0 s.
+delivery rows 3522 -> 3522, real sends 3502 -> 3502
+PASS  re-published jobs created no new rows and no new sends
+
+### Proof (c) - dead letter retry through the real API (worker restarted with FAKE_FAIL_RATE=0: the provider has 'recovered')
+PASS  GET /v1/dead-letters lists the client's dead letters  (api 20, database 20)
+PASS  another client's GET /v1/dead-letters shows none of them  (items 0)
+PASS  another client's POST retry on that id returns 404  (status 404)
+PASS  retry of an unknown id returns 404  (status 404)
+PASS  POST retry on 5 dead letters returns 202  (202,202,202,202,202)
+PASS  retrying the same dead letter again returns 409  (status 409)
+Queue idle after 0 s.
+PASS  the retried deliveries are now sent  (5 of 5)
+PASS  each has exactly one real send  (5 of 5)
+PASS  their dead letters are marked retried  (5 of 5)
+PASS  their notifications moved to delivered / partially_delivered  (5 of 5)
+RESULT: PASS
+
+--- full check after the retries
+deliveries: sent 3507, dead 15, pending 0
+PASS  every 'dead' delivery has exactly one open dead letter, and no other row has one  (dead without letter 0, letter without dead 0)
+RESULT: PASS
+
+### Reading it
+- (a) 3,522 deliveries: 3,502 sent (1,182 of them only after 1-4 retries), 20 dead after all 5 attempts, 0 pending.
+  Every dead delivery has exactly one dead letter. No delivery has more than one real send.
+- (c) 5 of the 20 dead letters retried through the API: all 5 sent, each with exactly one real send; the
+  other client gets 404 (and an empty list); a second retry of the same dead letter gets 409.
+
+Secret scan of every API, relay and worker log from these runs (API key, DATABASE_URL): none found

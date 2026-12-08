@@ -10,7 +10,7 @@ Relay is a notification platform (Part 3, Option 1 of the graduation task). Many
 - The developer writes `DESIGN.md`, `LEARNING-LOG.md`, the diagrams, and the videos. Never write or edit those. You may write `docs/PROTOTYPE.md` and proof files.
 - The developer is a beginner. Explain in simple English. Explain any new term in one line.
 
-**Current phase: Phase 3a (delivery worker: Strategy, Adapter, dedupe claim; no retry yet). Phases 0-2 are done. Next: 3b (retry, circuit breaker, dead letters).**
+**Current phase: Phase 3b (retry, circuit breaker, dead letters, recovery). Phases 0-3a are done. Next: Phase 4 (proofs).**
 
 ## 2. Ports and names (hard rule)
 
@@ -74,8 +74,10 @@ Layer rules: routes never run SQL. Repositories are the only place SQL runs. Onl
 - `docker compose up -d` (start Postgres and Redis).
 - `npm run db:migrate` (apply new SQL migrations), `npm run db:seed` (demo client + 1,000 users; safe to re-run).
 - `npm run worker:outbox` (outbox relay: moves pending outbox rows onto the BullMQ queue).
-- `npm run worker:delivery` (delivery worker: chooses channels, claims each delivery, calls FakePush/FakeEmail; every call goes to `provider_calls`).
-- `npm run dev:reset` (LOCAL ONLY: empties notifications, outbox, deliveries, dead_letters, provider_calls and the queue; keeps the seed; refuses unless localhost:5441 and localhost:6391). Run it before each proof or load test.
+- `npm run worker:delivery` (delivery worker: chooses channels, claims each delivery, asks the provider's circuit breaker, calls FakePush/FakeEmail, retries with backoff, marks dead + dead letter after the last attempt; runs recovery at startup and every minute).
+- Deliveries end `sent` or `dead`. API: `GET /v1/dead-letters`, `POST /v1/dead-letters/:id/retry` (own client only). `/health` shows breaker state.
+- Drills: `tsx --env-file=.env scripts/proof-delivery.ts provider <fake-push|fake-email|all> <down|up>` switches a fake provider fully off/on.
+- `npm run dev:reset` (LOCAL ONLY: empties notifications, outbox, deliveries, dead_letters, provider_calls, the queue, breakers and provider switches; keeps the seed; refuses unless localhost:5441 and localhost:6391). Run it before each proof or load test.
 - API auth: `Authorization: Bearer <RELAY_DEV_API_KEY>`. `POST /v1/notifications` needs an `Idempotency-Key` header.
 - `node scripts/verify.mjs` runs everything once at the end of a task.
 

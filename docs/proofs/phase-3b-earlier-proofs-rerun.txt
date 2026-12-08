@@ -1,0 +1,62 @@
+Earlier proofs re-run on the Phase 3b code
+Date: 2026-12-08T19:10Z. Real API (3200), Postgres (5441), Redis (6391). Scripts: scripts/proof-accept-outbox.ts, scripts/proof-delivery.ts.
+
+Phase 2 accept checks and the Phase 3a re-publish check: see phase-3b-retry-and-dead-letters.txt (both PASS).
+
+### Earlier proof re-run 1 - poison outbox row (scripts/proof-poison-row.ts)
+Before: 3 pending rows, poison-1 is the oldest (first in line)
+  poison-1: outbox=pending attempts=0 due_in_ms=0 notification=accepted last_error=-
+  poison-2: outbox=pending attempts=0 due_in_ms=0 notification=accepted last_error=-
+  poison-3: outbox=pending attempts=0 due_in_ms=0 notification=accepted last_error=-
+poll 1: {"claimed":3,"published":0,"retried":1,"gaveUp":0}
+After poll 1
+  poison-1: outbox=pending attempts=1 due_in_ms=987 notification=accepted last_error=Error: Job rejected (simulated poison)
+  poison-2: outbox=pending attempts=0 due_in_ms=0 notification=accepted last_error=-
+  poison-3: outbox=pending attempts=0 due_in_ms=0 notification=accepted last_error=-
+poll 2: {"claimed":2,"published":2,"retried":0,"gaveUp":0}
+After poll 2
+  poison-1: outbox=pending attempts=1 due_in_ms=893 notification=accepted last_error=Error: Job rejected (simulated poison)
+  poison-2: outbox=published attempts=1 due_in_ms=- notification=queued last_error=-
+  poison-3: outbox=published attempts=1 due_in_ms=- notification=queued last_error=-
+poll 3: {"claimed":1,"published":0,"retried":1,"gaveUp":0}
+After poll 3
+  poison-1: outbox=pending attempts=2 due_in_ms=1984 notification=accepted last_error=Error: Job rejected (simulated poison)
+  poison-2: outbox=published attempts=1 due_in_ms=- notification=queued last_error=-
+  poison-3: outbox=published attempts=1 due_in_ms=- notification=queued last_error=-
+poll 4: {"claimed":1,"published":0,"retried":0,"gaveUp":1}
+After poll 4
+  poison-1: outbox=failed attempts=3 due_in_ms=- notification=failed last_error=Error: Job rejected (simulated poison)
+  poison-2: outbox=published attempts=1 due_in_ms=- notification=queued last_error=-
+  poison-3: outbox=published attempts=1 due_in_ms=- notification=queued last_error=-
+Queue: poison job present? false. Job for poison-2 present? true
+Job retention stored on a real job: removeOnComplete={"age":86400,"count":100000} removeOnFail={"age":604800,"count":100000}
+
+### Earlier proof re-run 2 - Phase 3a kill test with retries on: 2,000 queued, worker A force-killed mid-send, worker B recovers
+PASS  all 2000 requests returned 202  ({"202":2000})
+worker A (concurrency 20, provider answer 150-450 ms) force-killed after ~4 s; jobs it finished: 239
+deliveries: sent 202, dead 0, pending 253 (live claim held by a worker: 27)
+provider SENT but worker never saved it (the crash window): 13
+--- worker B started
+Queue idle after 105 s.
+worker B channel outcomes: sent_duplicate 13
+notifications 2000, delivery rows 3520, provider calls 5416
+PASS  no duplicate delivery rows: one per (notification, channel)  (rows 3520, distinct 3520)
+PASS  delivery rows match the channels each user's preferences allow  (expected 3520)
+notification statuses: delivered 1940, failed 4, no_channels 40, partially_delivered 16
+PASS  every notification reached a final status  (unfinished 0)
+PASS  users with every channel off got no_channels and no deliveries  (no_channels 40, expected 40)
+deliveries: sent 3500, dead 20, pending 0
+PASS  every delivery ended sent or dead; none stuck pending  (pending 0, other 0)
+provider calls by outcome: duplicate 13, failure 1631, success 3500, timeout 272
+PASS  no delivery was ever really sent twice (max successful provider sends per delivery = 1)  (max 1)
+PASS  every 'sent' delivery has exactly one successful provider send  (bad 0)
+PASS  every 'sent' delivery stores the provider's real message id  (mismatch 0)
+sent only after one or more retries: 1202
+PASS  every 'dead' delivery has zero successful sends  (bad 0)
+PASS  every 'dead' delivery used all 5 attempts  (bad 0)
+PASS  every 'dead' delivery has exactly one open dead letter, and no other row has one  (dead without letter 0, letter without dead 0)
+deliveries the provider answered 'duplicate' (a repeat call was refused): 13
+PASS  each of those is 'sent' with exactly one real send  (13 of 13)
+RESULT: PASS
+
+Secret scan of every API, relay and worker log from these runs (API key, DATABASE_URL): none found
