@@ -227,7 +227,7 @@ Counting millions of delivery rows on every request would be slow, so the campai
 
 ## Section 3: API design
 
-All endpoints except `/health` need the header `Authorization: Bearer <api key>`. Only a hash of the key is stored. All inputs are validated with Zod, and unknown fields are rejected.
+All endpoints except `/health` and `/health/pool` need the header `Authorization: Bearer <api key>`. Only a hash of the key is stored. All inputs are validated with Zod, and unknown fields are rejected.
 
 | Method and path | Purpose | Request | Success | Errors |
 |---|---|---|---|---|
@@ -235,7 +235,8 @@ All endpoints except `/health` need the header `Authorization: Bearer <api key>`
 | GET /v1/notifications/{id} | Status and per-channel deliveries | none | 200 | 400 not a UUID, 401, 404 (also when it belongs to another client) |
 | GET /v1/dead-letters | List this client's dead letters | none | 200 | 401 |
 | POST /v1/dead-letters/{id}/retry | Give a dead delivery a fresh set of attempts | none | 202 | 401, 404 (another client's id), 409 (already retried) |
-| GET /health | Liveness and dependency state | none | 200 | 503 when the database is unreachable |
+| GET /health | Liveness and dependency state, including each provider's circuit breaker state | none | 200 | 503 when the database is unreachable |
+| GET /health/pool | The API's database connection pool (size, max, idle, waiting), without any database call | none | 200 | none |
 
 Design-only endpoints (not in the prototype):
 
@@ -251,17 +252,17 @@ Design-only endpoints (not in the prototype):
 
 ## Section 4: Data model
 
-Single PostgreSQL database in the prototype. `[FILL]` Check each table against the migration files (0001 to 0010) and correct any column I missed.
+Single PostgreSQL database in the prototype. Columns below are checked against migrations 0001 to 0010.
 
 | Table | Purpose | Key columns |
 |---|---|---|
-| clients | Apps that send through Relay | id, name, api_key_hash |
-| user_preferences | Channel flags, quiet hours, time zone | user_id, client_id, push/email/sms/whatsapp, quiet hours, time_zone, updated_at |
-| notifications | One row per accepted request | id, client_id, user_id, idempotency_key, payload (jsonb), status, created_at |
-| outbox | Events waiting to be published to the queue | id, notification_id, status (pending, published, failed), attempts, created_at, published_at |
-| deliveries | One row per notification and channel | id, notification_id, channel, status (pending, sent, dead), attempts, provider_message_id, last_error, claimed_until, next_attempt_at, created_at, updated_at |
+| clients | Apps that send through Relay | id, name, api_key_hash, created_at |
+| user_preferences | Channel flags, quiet hours, time zone | primary key (client_id, user_id); push, email, sms, whatsapp; quiet_hours_start, quiet_hours_end (both set or both empty); time_zone (default UTC); updated_at |
+| notifications | One row per accepted request | id, client_id, user_id, idempotency_key, payload (jsonb), status (accepted, queued, delivered, partially_delivered, failed, no_channels), created_at |
+| outbox | Events waiting to be published to the queue | id, notification_id (unique), status (pending, published, failed), attempts, next_attempt_at, last_error, created_at, published_at |
+| deliveries | One row per notification and channel | id, notification_id, channel (push, email, sms, whatsapp), status (pending, sent, dead; "failed" is allowed but no longer written), attempts, provider_message_id, last_error, claimed_until, next_attempt_at, created_at, updated_at |
 | dead_letters | Deliveries that used all attempts | id, delivery_id, reason, created_at, retried_at |
-| provider_calls | Every call to a provider, for counting | id, delivery_id, provider, outcome (success, failure, timeout, duplicate), idempotency_key, created_at |
+| provider_calls | Every call to a provider, for counting | id, delivery_id, provider, outcome (success, failure, timeout, duplicate), idempotency_key, provider_message_id, created_at |
 
 Relationships: notifications 1 to many deliveries, deliveries 1 to many provider_calls, deliveries 1 to 0 or 1 dead_letters, notifications 1 to 1 outbox.
 
@@ -271,9 +272,13 @@ Constraints and indexes, and why each exists:
 |---|---|
 | UNIQUE(client_id, idempotency_key) on notifications | One notification per client key, enforced by Postgres even if the code has a bug |
 | UNIQUE(notification_id, channel) on deliveries | One delivery per channel per notification |
-| Partial index on outbox(created_at) WHERE status = 'pending' | The relay polls only pending rows, and this index holds only those, so it stays small |
-| Partial index on deliveries for pending rows by due time | Finds due and stuck deliveries without scanning sent rows (the vast majority). `[FILL]` confirm the exact definition in migration 0010 |
-| Partial unique index on provider_calls (one success per key) | Lets the fake provider record at most one success per idempotency key |
+| UNIQUE(notification_id) on outbox | Exactly one outbox event per notification |
+| UNIQUE index on clients(api_key_hash) | Every request looks up its client by key hash; also stops two clients sharing a key |
+| `outbox_pending_next_attempt_idx` on outbox(next_attempt_at) WHERE status = 'pending' (migration 0008; replaced the created_at index from 0004) | The relay claims pending rows that are due, soonest first; published and failed rows drop out, so it stays small |
+| `deliveries_pending_next_attempt_idx` on deliveries(next_attempt_at) WHERE status = 'pending' (migration 0010; replaced the updated_at index from 0005) | Finds due and stuck deliveries without scanning sent rows (the vast majority) |
+| `provider_calls_one_success_per_key`: UNIQUE on provider_calls(provider, idempotency_key) WHERE outcome = 'success' (migration 0009) | Lets the fake provider record at most one success per idempotency key |
+| Index on provider_calls(delivery_id) | Counting calls per delivery without scanning the whole table |
+| Indexes on dead_letters(created_at DESC) and dead_letters(delivery_id) | Listing newest first, and checking one delivery's dead letters on retry |
 | CHECK constraints on status, channel and outcome columns | A typo such as "delivred" is rejected by Postgres |
 
 `[FILL]` Add one line on partitioning by day for notifications, deliveries and provider_calls (cheap archive by dropping old partitions, from Section 2.4).
@@ -319,13 +324,13 @@ Layers, each with one job:
 
 Honest limit: exactly-once to an outside provider is impossible. A provider can send and then time out before we hear back. Relay gives at-least-once calls, at-most-once send where the provider supports idempotency keys. Providers without that support can produce one real duplicate after a crash in that window.
 
-Evidence: `docs/proofs/phase-3a-delivery.txt` (16 deliveries caught mid-send in a worker kill, each with exactly one real send) and `docs/proofs/phase-4-no-duplicates.txt` (two runs of 2,000 notifications with the relay and a worker force-killed, 0 duplicates). `[FILL]` mention the negative control once it exists.
+Evidence: `docs/proofs/phase-3a-delivery.txt` (16 deliveries caught mid-send in a worker kill, each with exactly one real send) and `docs/proofs/phase-4-no-duplicates.txt` (two runs of 2,000 notifications with the relay and a worker force-killed, 0 duplicates). Negative control, `docs/proofs/phase-4-negative-control.txt`: the same proof run with the provider ignoring idempotency keys and the worker's claim switched off reported FAIL (6 deliveries really sent twice), and passed again with both switched back on. So the duplicate checks can really see double sends.
 
 ### 6.2 The outbox and crash recovery
-`[FILL]` In your words: the problem (saved but never queued), the fix (save the event in the same transaction), the relay, `SKIP LOCKED`, at-least-once publishing and why the layers above catch repeats, the 5-second Redis publish timeout, and the poison-row cap. Evidence: `docs/proofs/phase-2-accept-outbox.txt` (killed with 700 of 3,000 published, after restart 0 pending, 3,000 published, 3,000 jobs). Known limit: the relay holds row locks while it talks to Redis, which is fine at this size and would change at 5,800 per second (claim first, publish after, or batch).
+`[FILL]` In your words: the problem (saved but never queued), the fix (save the event in the same transaction), the relay, `SKIP LOCKED`, at-least-once publishing and why the layers above catch repeats, the 5-second Redis publish timeout, and the poison-row cap. Evidence: `docs/proofs/phase-2-accept-outbox.txt` (relay force-killed with 625 of 3,000 published; after restart it published the other 2,375: 0 pending, 3,000 published, 3,000 jobs). Facts for your words: the publish to Redis times out after 5 seconds; a row that keeps failing is pushed back (1 s, 2 s, 4 s, up to 60 s) and marked failed after 20 attempts by default (`OUTBOX_MAX_ATTEMPTS`). Known limit: the relay holds row locks while it talks to Redis, which is fine at this size and would change at 5,800 per second (claim first, publish after, or batch).
 
 ### 6.3 Provider outage
-`[FILL]` Use your Interview question 5 answer: 202 keeps working, deliveries wait with a due time in Postgres and delayed jobs in Redis, the breaker opens, waiting does not use up attempts, a 60-second sweeper rebuilds the queue, half-open test calls, draining needs spare capacity, optional expiry for time-sensitive messages. Evidence: Phase 5b drill (d).
+`[FILL]` Use your Interview question 5 answer: 202 keeps working, deliveries wait with a due time in Postgres and delayed jobs in Redis, the breaker opens, waiting does not use up attempts, a 60-second sweeper rebuilds the queue, half-open test calls, draining needs spare capacity, optional expiry for time-sensitive messages. Evidence so far: `docs/proofs/phase-3b-breaker-provider-down.txt` (both providers down for 45 seconds: the breakers opened, provider calls grew by only about 1 per provider every 10 seconds, all 528 deliveries waited without using attempts and were sent after recovery, 0 dead). The full 5-minute outage is Phase 5b drill (d).
 
 ## Section 7: Design patterns
 
@@ -367,17 +372,17 @@ Write your prediction before each drill, then fill the result from `docs/proofs/
 | # | Failure | Detection | Handling | My prediction | Result |
 |---|---|---|---|---|---|
 | 1 | PostgreSQL primary down | `/health` returns 503, errors in API logs | API returns clean 503, clients retry with the same key, standby promoted in the full design | `[FILL]` | Drill (e) |
-| 2 | Redis down | Publish timeout (5 s), breaker state unavailable | API keeps returning 202, outbox rows stay pending, work rebuilt from Postgres on recovery | `[FILL]` | Drill (c) |
-| 3 | Email provider down for 5 minutes | Breaker opens after repeated failures | Deliveries wait, waiting does not use attempts, drain after recovery | `[FILL]` | Drill (d) |
-| 4 | Provider sends then times out | Timeout with no answer | Retry with the same idempotency key, provider answers "duplicate", counted as success | `[FILL]` | Phase 3a kill test |
-| 5 | Delivery worker crashes mid-send | Stalled job, expired lease | Another worker reclaims the job after the lease, dedupe layers stop a second send | `[FILL]` | Drill (a) |
-| 6 | Outbox relay crashes | Pending outbox rows growing | Restart resumes from pending rows, nothing lost | `[FILL]` | Phase 2 kill test |
-| 7 | Outbox row that always fails to publish (poison row) | Attempts counter | Capped at 3 attempts, marked failed, does not block other rows | `[FILL]` | Phase 2 proof |
+| 2 | Redis down | Publish timeout (5 s), breaker state unavailable | API keeps returning 202, outbox rows stay pending, work rebuilt from Postgres on recovery | `[FILL]` | So far (`phase-3b-redis-down-and-switch-gate.txt`): Redis stopped 44 s mid-run; `/health` stayed 200 with breakers "unavailable", provider calls stopped, the worker survived, afterwards 704 of 704 sent, each once. Full 60 s drill (c) pending |
+| 3 | Email provider down for 5 minutes | Breaker opens after repeated failures | Deliveries wait, waiting does not use attempts, drain after recovery | `[FILL]` | Partly (`phase-3b-breaker-provider-down.txt`): 45 s outage, not 5 minutes; ~1 call per provider every 10 s while down, 528 of 528 sent after recovery, 0 dead. Full drill (d) pending |
+| 4 | Provider sends then times out | Timeout with no answer | Retry with the same idempotency key, provider answers "duplicate", counted as success | `[FILL]` | `phase-3b-redis-down-and-switch-gate.txt` run 2 (answers close to the 2 s timeout): 133 deliveries retried after a timeout got "duplicate" and were marked sent, one real send each. Limit found: 1 delivery timed out on all 5 attempts and was marked dead although it was delivered once |
+| 5 | Delivery worker crashes mid-send | Stalled job, expired lease | Another worker reclaims the job after the lease, dedupe layers stop a second send | `[FILL]` | `phase-3a-delivery.txt`: 16 deliveries caught mid-send, each answered "duplicate" on retry, one real send each. `phase-4-no-duplicates.txt`: worker force-killed in every run, max 1 real send per delivery. Drill (a) pending |
+| 6 | Outbox relay crashes | Pending outbox rows growing | Restart resumes from pending rows, nothing lost | `[FILL]` | `phase-2-accept-outbox.txt`: killed with 625 of 3,000 published; after restart 0 pending, 3,000 published, 3,000 jobs |
+| 7 | Outbox row that always fails to publish (poison row) | Attempts counter | Pushed back with growing waits; marked failed after 20 attempts by default (`OUTBOX_MAX_ATTEMPTS`); does not block other rows | `[FILL]` | `phase-2-poison-retention-reset.txt` (cap set to 3 for the proof): retried after ~1 s and ~2 s, failed at attempt 3, the 2 rows behind it published on the next poll |
 | 8 | API server crashes | Load balancer health check fails | Other instances take over, idempotency makes retries safe | `[FILL]` | `[FILL]` |
-| 9 | Queue backs up (broadcast) | Queue depth, outbox pending | Backpressure on fan-out, separate bulk queue | `[FILL]` | Phase 5a (backlog of 2,463 jobs drained) |
-| 10 | Database connection pool exhausted | Pool waiting count (`/health/pool`) | Requests queue, then time out | `[FILL]` | Phase 5a |
-| 11 | Provider returns failures at 50% | Failure rate, retry counts | Retries with backoff, breaker, dead letters | `[FILL]` | Drill (b) |
-| 12 | Duplicate client requests | Idempotent-Replayed header | Same answer returned, no second notification | `[FILL]` | Phase 2 and 4 proofs |
+| 9 | Queue backs up (broadcast) | Queue depth, outbox pending | Backpressure on fan-out, separate bulk queue | `[FILL]` | `phase-5a-load-test.txt` run 2: Redis queue peaked at 2,463 waiting jobs; everything delivered 92 s after the load stopped; 0 pending, 0 duplicates |
+| 10 | Database connection pool exhausted | Pool waiting count (`/health/pool`) | Requests queue, then time out | `[FILL]` | `phase-5a-load-test.txt`: at a steady 400/s, 127 requests waiting on average with pool 10; up to 3,436 with workers running; pool 40 removed the wait but did not raise throughput |
+| 11 | Provider returns failures at 50% | Failure rate, retry counts | Retries with backoff, breaker, dead letters | `[FILL]` | Only 30% tested so far (`phase-3b-retry-and-dead-letters.txt`, `phase-4-no-duplicates.txt`): every delivery ended sent or dead, dead ones after exactly 5 attempts with a dead letter. 50% drill (b) pending |
+| 12 | Duplicate client requests | Idempotent-Replayed header | Same answer returned, no second notification | `[FILL]` | `phase-2-accept-outbox.txt`: 20 racing requests with one key created 1 notification. `phase-4-no-duplicates.txt`: 2,500 requests (500 repeats) created 2,000 notifications in every run |
 | 13 | Whole region offline | Out of scope | Not handled in this design | `[FILL]` | not tested |
 
 ## Section 11: Trade-offs
@@ -392,7 +397,9 @@ At least five. Suggested, with what was given up:
 6. The relay keeps row locks while it publishes to Redis. Gave up: scale at very high rates. Fine at prototype size.
 7. A timeout counts as "not sent" and is retried with the same key. Gave up: simplicity, in exchange for never losing a send.
 
-`[FILL]` Keep at least five, in your words, and link to the decision records in `docs/decisions/`.
+Decision records behind these: `docs/decisions/0001-idempotent-accept-and-outbox-relay.md`, `0002-delivery-dedupe-and-quiet-hours.md`, `0003-retry-breaker-dead-letters.md`, `0004-negative-control.md`.
+
+`[FILL]` Keep at least five, in your words.
 
 ## Section 12: Rough cost at 100,000 users
 
