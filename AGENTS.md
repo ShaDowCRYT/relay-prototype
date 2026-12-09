@@ -10,7 +10,7 @@ Relay is a notification platform (Part 3, Option 1 of the graduation task). Many
 - The developer writes `DESIGN.md`, `LEARNING-LOG.md`, the diagrams, and the videos. Never write or edit those. You may write `docs/PROTOTYPE.md` and proof files.
 - The developer is a beginner. Explain in simple English. Explain any new term in one line.
 
-**Current phase: Phase 5a (k6 load test). Phases 0-4 are done. Next: Phase 5b (failure drills).**
+**Current phase: Phase 5b (failure drills and docs/PROTOTYPE.md). Phases 0-5a are done. The prototype is complete.**
 
 ## 2. Ports and names (hard rule)
 
@@ -83,6 +83,7 @@ Layer rules: routes never run SQL. Repositories are the only place SQL runs. Onl
 - `tsx --env-file=.env scripts/proof-no-duplicates.ts [--append]` (after `npm run dev:reset`, with no API/workers running): starts the whole system itself, sends 2,000 + 500 repeats, force-kills the relay and a worker, checks the database, writes `docs/proofs/phase-4-no-duplicates.txt`.
 - `... proof-no-duplicates.ts --negative-control` runs the same checks with `UNSAFE_NO_DEDUPE=true` (dev/test only): must report FAIL; writes `docs/proofs/phase-4-negative-control.txt`. Never set `UNSAFE_NO_DEDUPE` anywhere else.
 - Load test: `load-tests/README.md` (k6 `load-tests/accept-peak.js`, `scripts/load-sampler.ts`, `load-tests/sample-cpu.ps1`). `GET /health/pool` = API pool numbers without a DB call. `API_DB_POOL_SIZE` (default 10).
+- Failure drills: `tsx --env-file=.env scripts/drills.ts <a|b|c|d|e> [--append]` (after `npm run dev:reset`, no API/workers running). Overview of everything: `docs/PROTOTYPE.md`.
 - `node scripts/verify.mjs` runs everything once at the end of a task.
 
 ## 7. Output format (from docs/WORKFLOW.md)

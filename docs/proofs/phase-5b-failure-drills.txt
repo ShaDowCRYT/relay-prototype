@@ -1,0 +1,552 @@
+Phase 5b failure drills, 2026-12-09
+===================================
+
+One Windows laptop; Postgres 17 and Redis 7 in Docker Desktop. Every drill started from npm run dev:reset and
+ran the real API, outbox relay and 2 delivery workers (scripts/drills.ts). Load: 100 requests/s, a new
+Idempotency-Key each, users without quiet hours. FAKE_FAIL_RATE=0.3 in every drill except (b), so some
+deliveries die after 5 attempts even in a "good" run. Each drill ends with the no-duplicates database checks.
+
+### Before the drills: a Postgres outage crashed the API (found and fixed first)
+Check on the Phase 5a code: stop Postgres for ~15 s with the API running. Result: the API process DIED.
+API log: "error: terminating connection due to administrator command" ... "Emitted 'error' event on
+BoundPool instance". Every request afterwards got no answer (curl status 000) until it was restarted.
+Cause: the pg pool had no "error" listener, so Node treated a dropped idle connection as fatal.
+Fixes: pool error listener + 3 s connect timeout (src/db/pool.ts); connection errors answer 503
+database_unavailable with Retry-After: 5 (src/lib/db-errors.ts, src/api/middleware.ts); delivery jobs retry in
+BullMQ with backoff when the database or Redis is unreachable (JOB_RETRY in src/workers/delivery-queue.ts).
+Same check after the fix:
+=== After the fix: same quick check (stop Postgres ~15 s) ===
+before outage: POST -> 202
+--- Postgres STOPPED
+POST -> 503   /health -> 503   API alive: yes
+POST -> 503   /health -> 503   API alive: yes
+POST -> 503   /health -> 503   API alive: yes
+--- Postgres STARTED
+after outage: POST -> 202   POST retry of an outage key (post-2) -> 202   API alive: yes
+API log, outage lines: 1 'connection lost' (no crash), 3 'Database unavailable' -> 503
+
+=== Drill (a) Kill a delivery worker mid-run (started 2026-12-09T15:13:55Z) ===
+Real API (pool 10), outbox relay, 2 delivery workers (20 jobs each, FAKE_FAIL_RATE=0.3); load 100 requests/s, a new Idempotency-Key each.
+t=  7s  started API, outbox relay, worker A, worker B
+t=  8s  api - | /health 200 | accepted 0 outbox_pending 0 deliveries pend 0 sent 0 dead 0 provider_calls 0 | queue wait 0 active 0 delayed 0 breakers push=closed,email=closed
+t= 13s  api 202:519 | /health 200 | accepted 509 outbox_pending 197 deliveries pend 166 sent 375 dead 0 provider_calls 580 | queue wait 159 active 37 delayed 37 breakers push=closed,email=closed
+t= 18s  api 202:510 | /health 200 | accepted 1027 outbox_pending 215 deliveries pend 241 sent 816 dead 0 provider_calls 1239 | queue wait 366 active 39 delayed 69 breakers push=closed,email=closed
+t= 23s  api 202:507 | /health 200 | accepted 1531 outbox_pending 70 deliveries pend 371 sent 1310 dead 0 provider_calls 2037 | queue wait 704 active 40 delayed 63 breakers push=closed,email=closed
+t= 28s  FORCE-KILLED worker A (alive: true)
+t= 28s  api 202:501 | /health 200 | accepted 2029 outbox_pending 80 deliveries pend 489 sent 1718 dead 0 provider_calls 2676 | queue wait 977 active 40 delayed 71 breakers push=closed,email=closed
+t= 38s  restarted worker A
+t= 67s  load finished: 6000 requests sent; answers 202:6000
+t= 67s  client retried 0 failed requests with the same Idempotency-Key: -
+t= 68s  api 202:3963 | /health 200 | accepted 6000 outbox_pending 101 deliveries pend 1334 sent 5321 dead 2 provider_calls 8259 | queue wait 3155 active 39 delayed 79 breakers push=closed,email=closed
+t= 73s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 1472 sent 5957 dead 2 provider_calls 9243 | queue wait 2856 active 39 delayed 97 breakers push=closed,email=closed
+t= 78s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 1562 sent 6598 dead 2 provider_calls 10233 | queue wait 2513 active 39 delayed 99 breakers push=closed,email=closed
+t= 83s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 1688 sent 7236 dead 3 provider_calls 11207 | queue wait 2191 active 39 delayed 89 breakers push=closed,email=closed
+t= 88s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 1777 sent 7800 dead 3 provider_calls 12096 | queue wait 1898 active 40 delayed 84 breakers push=closed,email=closed
+t= 93s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 1871 sent 8420 dead 4 provider_calls 13052 | queue wait 1573 active 39 delayed 88 breakers push=closed,email=closed
+t= 98s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 1519 sent 8876 dead 6 provider_calls 13780 | queue wait 1181 active 40 delayed 133 breakers push=closed,email=closed
+t=103s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 1045 sent 9347 dead 9 provider_calls 14516 | queue wait 795 active 39 delayed 122 breakers push=closed,email=closed
+t=108s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 511 sent 9878 dead 12 provider_calls 15315 | queue wait 310 active 40 delayed 143 breakers push=closed,email=closed
+t=113s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 155 sent 10229 dead 17 provider_calls 15822 | queue wait 0 active 14 delayed 140 breakers push=closed,email=closed
+t=118s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 78 sent 10299 dead 24 provider_calls 15923 | queue wait 0 active 5 delayed 72 breakers push=closed,email=closed
+t=123s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 13 sent 10346 dead 42 provider_calls 15989 | queue wait 0 active 2 delayed 11 breakers push=closed,email=closed
+t=128s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 0 sent 10356 dead 45 provider_calls 16001 | queue wait 0 active 0 delayed 0 breakers push=closed,email=closed
+t=128s  everything finished
+time to finish: 61 s after the load ended, 90 s after the fault ended
+--- process health ---
+api: running
+relay: running
+worker-a: exited (code SIGKILL)
+worker-b: running
+worker-a-restarted: running
+PASS  the API process never crashed
+--- log evidence ---
+workers: breaker refused because Redis state unreadable ("Circuit breaker state unavailable, not calling the provider"): 0
+workers: breaker result not recorded ("store unavailable"): 0
+workers: BullMQ/Redis connection errors ("Delivery worker error"): 0
+workers: job errors that BullMQ will retry ("Delivery job error"): 0
+workers: deferred while a breaker was open ("breaker_open" outcomes): 161
+workers: retries scheduled ("will retry"): 5588; dead after final attempt: 45
+relay: publish failures ("Outbox publish failed, will retry"): 0; poll failures: 0
+api: 503 database_unavailable logged: 0; idle connections dropped (no crash): 0
+--- checks (database only) ---
+client view: 6000 keys sent, 6000 confirmed with 202 (first try or retry)
+notifications 6000, keys with more than one notification 0
+PASS  exactly one notification per idempotency key
+delivery rows 10401, (notification, channel) pairs with more than one row 0
+PASS  exactly one deliveries row per (notification, channel)
+PASS  delivery rows match the channels the users' preferences allow  (expected 10401)
+deliveries: sent 10356, dead 45, pending 0
+PASS  every delivery ended sent or dead (none pending)
+notification statuses: delivered 5822, failed 8, no_channels 133, partially_delivered 37
+PASS  every notification has a final status  (unfinished 0)
+PASS  every outbox row was published  (not published 0)
+PASS  provider success rows per delivery <= 1 (no message really sent twice)  (max 1)
+PASS  successful provider sends equal sent deliveries  (success rows 10356, sent 10356)
+PASS  every dead delivery has its dead letter  (missing 0)
+provider calls 16001 vs deliveries 10401; by outcome: duplicate 2, failure 4877, success 10356, timeout 766
+PASS  every key the client got a 202 for has its notification  (confirmed 6000)
+PASS  everything finished
+RESULT: PASS
+(process logs for this drill: relay-drill-a-BpWt3j in the system temp folder)
+
+=== Drill (b) FAKE_FAIL_RATE=0.5 under the same load (started 2026-12-09T15:16:51Z) ===
+Real API (pool 10), outbox relay, 2 delivery workers (20 jobs each, FAKE_FAIL_RATE=0.5); load 100 requests/s, a new Idempotency-Key each.
+t=  6s  started API, outbox relay, worker A, worker B
+t=  6s  api - | /health 200 | accepted 0 outbox_pending 0 deliveries pend 0 sent 0 dead 0 provider_calls 0 | queue wait 0 active 0 delayed 0 breakers push=closed,email=closed
+t= 12s  api 202:546 | /health 200 | accepted 543 outbox_pending 152 deliveries pend 496 sent 183 dead 0 provider_calls 427 | queue wait 100 active 39 delayed 289 breakers push=closed,email=open
+t= 17s  api 202:527 | /health 200 | accepted 1073 outbox_pending 77 deliveries pend 1006 sent 417 dead 0 provider_calls 985 | queue wait 270 active 39 delayed 617 breakers push=closed,email=open
+t= 22s  api 202:537 | /health 200 | accepted 1606 outbox_pending 217 deliveries pend 1155 sent 592 dead 0 provider_calls 1334 | queue wait 668 active 39 delayed 670 breakers push=closed,email=open
+t= 28s  api 202:544 | /health 200 | accepted 2134 outbox_pending 109 deliveries pend 1779 sent 842 dead 0 provider_calls 1907 | queue wait 1879 active 35 delayed 24 breakers push=closed,email=half_open
+t= 33s  api 202:538 | /health 200 | accepted 2688 outbox_pending 128 deliveries pend 2419 sent 1075 dead 2 provider_calls 2495 | queue wait 2015 active 39 delayed 409 breakers push=closed,email=open
+t= 39s  api 202:533 | /health 200 | accepted 3222 outbox_pending 191 deliveries pend 2509 sent 1153 dead 3 provider_calls 2651 | queue wait 2792 active 40 delayed 84 breakers push=open,email=closed
+t= 44s  api 202:538 | /health 200 | accepted 3758 outbox_pending 148 deliveries pend 3087 sent 1451 dead 3 provider_calls 3277 | queue wait 2931 active 40 delayed 497 breakers push=open,email=closed
+t= 49s  api 202:531 | /health 200 | accepted 4291 outbox_pending 135 deliveries pend 3539 sent 1699 dead 3 provider_calls 3831 | queue wait 3585 active 40 delayed 267 breakers push=open,email=closed
+t= 55s  api 202:531 | /health 200 | accepted 4823 outbox_pending 51 deliveries pend 3233 sent 2005 dead 3 provider_calls 4517 | queue wait 3822 active 40 delayed 354 breakers push=open,email=closed
+t= 60s  api 202:530 | /health 200 | accepted 5350 outbox_pending 79 deliveries pend 3108 sent 2277 dead 10 provider_calls 5149 | queue wait 4245 active 40 delayed 231 breakers push=open,email=closed
+t= 65s  api 202:534 | /health 200 | accepted 5882 outbox_pending 60 deliveries pend 3728 sent 2520 dead 10 provider_calls 5764 | queue wait 4435 active 38 delayed 552 breakers push=open,email=closed
+t= 66s  load finished: 6000 requests sent; answers 202:6000
+t= 66s  client retried 0 failed requests with the same Idempotency-Key: -
+t= 66s  api 202:111 | /health 200 | accepted 6000 outbox_pending 82 deliveries pend 3853 sent 2584 dead 10 provider_calls 5922 | queue wait 4516 active 40 delayed 617 breakers push=open,email=closed
+t= 71s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 4436 sent 2651 dead 10 provider_calls 6028 | queue wait 4090 active 40 delayed 1050 breakers push=open,email=open
+t= 77s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 5847 sent 2651 dead 10 provider_calls 6028 | queue wait 2549 active 40 delayed 2573 breakers push=open,email=open
+t= 82s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 6276 sent 2986 dead 11 provider_calls 6816 | queue wait 4846 active 39 delayed 134 breakers push=closed,email=closed
+t= 87s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 6453 sent 3376 dead 11 provider_calls 7701 | queue wait 4695 active 39 delayed 150 breakers push=closed,email=closed
+t= 92s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 6696 sent 3694 dead 11 provider_calls 8393 | queue wait 4444 active 38 delayed 309 breakers push=open,email=closed
+t= 97s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 6506 sent 3884 dead 11 provider_calls 8831 | queue wait 3313 active 40 delayed 1410 breakers push=open,email=closed
+t=102s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 6175 sent 4215 dead 11 provider_calls 9526 | queue wait 4376 active 40 delayed 347 breakers push=open,email=open
+t=107s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 5860 sent 4530 dead 11 provider_calls 10263 | queue wait 3724 active 40 delayed 806 breakers push=open,email=closed
+t=112s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 5487 sent 4901 dead 13 provider_calls 11065 | queue wait 4009 active 40 delayed 278 breakers push=closed,email=closed
+t=117s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 5033 sent 5354 dead 14 provider_calls 12041 | queue wait 3819 active 39 delayed 248 breakers push=closed,email=closed
+t=122s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 4706 sent 5681 dead 14 provider_calls 12755 | queue wait 3651 active 40 delayed 208 breakers push=open,email=open
+t=127s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 4335 sent 6051 dead 15 provider_calls 13556 | queue wait 3249 active 39 delayed 247 breakers push=closed,email=open
+t=132s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 4032 sent 6352 dead 17 provider_calls 14193 | queue wait 3161 active 40 delayed 258 breakers push=closed,email=half_open
+t=138s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 3737 sent 6645 dead 19 provider_calls 14863 | queue wait 2878 active 40 delayed 274 breakers push=closed,email=open
+t=143s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 3717 sent 6665 dead 19 provider_calls 14897 | queue wait 1687 active 37 delayed 1459 breakers push=open,email=open
+t=148s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 3502 sent 6877 dead 22 provider_calls 15384 | queue wait 1558 active 38 delayed 1498 breakers push=open,email=closed
+t=153s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 3227 sent 7152 dead 22 provider_calls 16014 | queue wait 2259 active 40 delayed 556 breakers push=open,email=closed
+t=158s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 2924 sent 7435 dead 42 provider_calls 16593 | queue wait 1657 active 40 delayed 964 breakers push=open,email=open
+t=163s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 2922 sent 7435 dead 44 provider_calls 16594 | queue wait 1070 active 34 delayed 1555 breakers push=open,email=open
+t=168s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 2894 sent 7463 dead 44 provider_calls 16681 | queue wait 724 active 38 delayed 1892 breakers push=open,email=closed
+t=173s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 2532 sent 7781 dead 88 provider_calls 17385 | queue wait 1788 active 36 delayed 546 breakers push=open,email=open
+t=179s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 2529 sent 7781 dead 91 provider_calls 17385 | queue wait 641 active 36 delayed 1691 breakers push=open,email=open
+t=184s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 2529 sent 7781 dead 91 provider_calls 17386 | queue wait 1794 active 39 delayed 535 breakers push=open,email=open
+t=189s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 2529 sent 7781 dead 91 provider_calls 17387 | queue wait 132 active 38 delayed 2198 breakers push=open,email=open
+t=194s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 2509 sent 7801 dead 91 provider_calls 17431 | queue wait 1347 active 35 delayed 966 breakers push=open,email=open
+t=199s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 2467 sent 7839 dead 95 provider_calls 17525 | queue wait 407 active 39 delayed 1902 breakers push=open,email=closed
+t=204s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 2254 sent 8023 dead 124 provider_calls 17938 | queue wait 1606 active 40 delayed 537 breakers push=closed,email=open
+t=209s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 1981 sent 8293 dead 127 provider_calls 18592 | queue wait 1293 active 35 delayed 582 breakers push=closed,email=open
+t=214s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 1668 sent 8597 dead 136 provider_calls 19268 | queue wait 1218 active 40 delayed 362 breakers push=closed,email=open
+t=220s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 1407 sent 8858 dead 136 provider_calls 19846 | queue wait 776 active 39 delayed 553 breakers push=open,email=open
+t=225s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 1363 sent 8896 dead 142 provider_calls 19936 | queue wait 245 active 40 delayed 1042 breakers push=open,email=closed
+t=230s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 1165 sent 9015 dead 221 provider_calls 20187 | queue wait 935 active 35 delayed 179 breakers push=open,email=open
+t=235s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 1165 sent 9015 dead 221 provider_calls 20187 | queue wait 0 active 0 delayed 1149 breakers push=open,email=open
+t=240s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 1163 sent 9016 dead 222 provider_calls 20227 | queue wait 978 active 40 delayed 129 breakers push=closed,email=open
+t=245s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 799 sent 9360 dead 242 provider_calls 20957 | queue wait 308 active 40 delayed 435 breakers push=closed,email=open
+t=250s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 432 sent 9649 dead 320 provider_calls 21582 | queue wait 0 active 13 delayed 415 breakers push=closed,email=open
+t=255s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 341 sent 9696 dead 364 provider_calls 21702 | queue wait 0 active 4 delayed 336 breakers push=open,email=open
+t=260s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 341 sent 9696 dead 364 provider_calls 21703 | queue wait 0 active 19 delayed 321 breakers push=open,email=open
+t=265s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 123 sent 9811 dead 467 provider_calls 21951 | queue wait 0 active 2 delayed 121 breakers push=closed,email=open
+t=270s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 121 sent 9811 dead 469 provider_calls 21953 | queue wait 0 active 2 delayed 119 breakers push=open,email=closed
+t=275s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 95 sent 9828 dead 478 provider_calls 21992 | queue wait 0 active 2 delayed 93 breakers push=open,email=closed
+t=280s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 26 sent 9862 dead 513 provider_calls 22074 | queue wait 0 active 2 delayed 24 breakers push=closed,email=closed
+t=285s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 5 sent 9874 dead 522 provider_calls 22094 | queue wait 0 active 0 delayed 5 breakers push=closed,email=closed
+t=290s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 1 sent 9874 dead 526 provider_calls 22098 | queue wait 0 active 0 delayed 1 breakers push=open,email=closed
+t=295s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 1 sent 9874 dead 526 provider_calls 22098 | queue wait 0 active 0 delayed 1 breakers push=open,email=closed
+t=300s  api - | /health 200 | accepted 6000 outbox_pending 0 deliveries pend 0 sent 9874 dead 527 provider_calls 22099 | queue wait 0 active 0 delayed 0 breakers push=open,email=closed
+t=300s  everything finished
+time to finish: 234 s after the load ended
+--- process health ---
+api: running
+relay: running
+worker-a: running
+worker-b: running
+PASS  the API process never crashed
+--- log evidence ---
+workers: breaker refused because Redis state unreadable ("Circuit breaker state unavailable, not calling the provider"): 0
+workers: breaker result not recorded ("store unavailable"): 0
+workers: BullMQ/Redis connection errors ("Delivery worker error"): 0
+workers: job errors that BullMQ will retry ("Delivery job error"): 0
+workers: deferred while a breaker was open ("breaker_open" outcomes): 33065
+workers: retries scheduled ("will retry"): 11698; dead after final attempt: 527
+relay: publish failures ("Outbox publish failed, will retry"): 0; poll failures: 0
+api: 503 database_unavailable logged: 0; idle connections dropped (no crash): 0
+dead deliveries by last error and attempts: 26 x [TimeoutError: fake-email send timed out after 2000 ms] after 5 attempts; 18 x [TimeoutError: fake-push send timed out after 2000 ms] after 5 attempts; 3 x [ProviderError: fake-email: rejected the email message for user-0319] after 5 attempts; 3 x [ProviderError: fake-push: rejected the push message for user-0365] after 5 attempts; 3 x [ProviderError: fake-email: rejected the email message for user-0390] after 5 attempts
+deliveries sent only after 1 or more retries: 5258; dead letters: 527
+--- checks (database only) ---
+client view: 6000 keys sent, 6000 confirmed with 202 (first try or retry)
+notifications 6000, keys with more than one notification 0
+PASS  exactly one notification per idempotency key
+delivery rows 10401, (notification, channel) pairs with more than one row 0
+PASS  exactly one deliveries row per (notification, channel)
+PASS  delivery rows match the channels the users' preferences allow  (expected 10401)
+deliveries: sent 9874, dead 527, pending 0
+PASS  every delivery ended sent or dead (none pending)
+notification statuses: delivered 5350, failed 84, no_channels 133, partially_delivered 433
+PASS  every notification has a final status  (unfinished 0)
+PASS  every outbox row was published  (not published 0)
+PASS  provider success rows per delivery <= 1 (no message really sent twice)  (max 1)
+PASS  successful provider sends equal sent deliveries  (success rows 9874, sent 9874)
+PASS  every dead delivery has its dead letter  (missing 0)
+provider calls 22099 vs deliveries 10401; by outcome: failure 11076, success 9874, timeout 1149
+PASS  every key the client got a 202 for has its notification  (confirmed 6000)
+PASS  everything finished
+RESULT: PASS
+(process logs for this drill: relay-drill-b-68BeHa in the system temp folder)
+
+=== Drill (c) Stop Redis for 60 seconds, then start it again (started 2026-12-09T15:22:25Z) ===
+Real API (pool 10), outbox relay, 2 delivery workers (20 jobs each, FAKE_FAIL_RATE=0.3); load 100 requests/s, a new Idempotency-Key each.
+t=  7s  started API, outbox relay, worker A, worker B
+t=  7s  api - | /health 200 | accepted 0 outbox_pending 0 deliveries pend 0 sent 0 dead 0 provider_calls 0 | queue wait 0 active 0 delayed 0 breakers push=closed,email=closed
+t= 12s  api 202:521 | /health 200 | accepted 517 outbox_pending 137 deliveries pend 162 sent 497 dead 0 provider_calls 776 | queue wait 133 active 37 delayed 64 breakers push=closed,email=closed
+t= 17s  api 202:505 | /health 200 | accepted 1023 outbox_pending 115 deliveries pend 249 sent 1005 dead 0 provider_calls 1576 | queue wait 293 active 39 delayed 94 breakers push=closed,email=closed
+t= 25s  REDIS STOPPED
+t= 25s  api 202:568 | /health 200 | accepted 1532 outbox_pending 0 deliveries pend 335 sent 1718 dead 0 provider_calls 2601 | queue: DOWN
+t= 30s  api 202:748 | /health 200 | accepted 2341 outbox_pending 809 deliveries pend 335 sent 1718 dead 0 provider_calls 2601 | queue: DOWN
+t= 35s  api 202:501 | /health 200 | accepted 2843 outbox_pending 1311 deliveries pend 335 sent 1718 dead 0 provider_calls 2601 | queue: DOWN
+t= 40s  api 202:501 | /health 200 | accepted 3344 outbox_pending 1812 deliveries pend 335 sent 1718 dead 0 provider_calls 2601 | queue: DOWN
+t= 45s  api 202:501 | /health 200 | accepted 3845 outbox_pending 2313 deliveries pend 335 sent 1718 dead 0 provider_calls 2601 | queue: DOWN
+t= 50s  api 202:501 | /health 200 | accepted 4346 outbox_pending 2814 deliveries pend 335 sent 1718 dead 0 provider_calls 2601 | queue: DOWN
+t= 55s  api 202:502 | /health 200 | accepted 4848 outbox_pending 3316 deliveries pend 335 sent 1718 dead 0 provider_calls 2601 | queue: DOWN
+t= 60s  api 202:502 | /health 200 | accepted 5349 outbox_pending 3817 deliveries pend 335 sent 1718 dead 0 provider_calls 2601 | queue: DOWN
+t= 65s  api 202:501 | /health 200 | accepted 5850 outbox_pending 4318 deliveries pend 335 sent 1718 dead 0 provider_calls 2601 | queue: DOWN
+t= 70s  api 202:500 | /health 200 | accepted 6350 outbox_pending 4818 deliveries pend 335 sent 1718 dead 0 provider_calls 2601 | queue: DOWN
+t= 75s  api 202:501 | /health 200 | accepted 6852 outbox_pending 5320 deliveries pend 335 sent 1718 dead 0 provider_calls 2601 | queue: DOWN
+t= 84s  REDIS STARTED (healthy)
+t= 84s  api 202:793 | /health 200 | accepted 7645 outbox_pending 6113 deliveries pend 335 sent 1718 dead 0 provider_calls 2601 | queue: DOWN
+t= 89s  api 202:600 | /health 200 | accepted 8244 outbox_pending 6712 deliveries pend 335 sent 1718 dead 0 provider_calls 2601 | queue: DOWN
+t= 95s  api 202:529 | /health 200 | accepted 8765 outbox_pending 7233 deliveries pend 533 sent 1829 dead 0 provider_calls 2774 | queue wait 482 active 78 delayed 160 breakers push=open,email=closed
+t=100s  api 202:534 | /health 200 | accepted 9304 outbox_pending 7072 deliveries pend 887 sent 2138 dead 0 provider_calls 3275 | queue wait 676 active 80 delayed 540 breakers push=open,email=closed
+t=105s  api 202:528 | /health 200 | accepted 9834 outbox_pending 6802 deliveries pend 1282 sent 2665 dead 0 provider_calls 4057 | queue wait 1783 active 80 delayed 72 breakers push=closed,email=closed
+t=111s  api 202:528 | /health 200 | accepted 10364 outbox_pending 6332 deliveries pend 1425 sent 3263 dead 0 provider_calls 5000 | queue wait 2515 active 80 delayed 71 breakers push=closed,email=closed
+t=116s  api 202:538 | /health 200 | accepted 10895 outbox_pending 5763 deliveries pend 1069 sent 3646 dead 0 provider_calls 5600 | queue wait 3296 active 80 delayed 58 breakers push=closed,email=open
+t=121s  api 202:533 | /health 200 | accepted 11429 outbox_pending 5397 deliveries pend 1461 sent 4034 dead 0 provider_calls 6215 | queue wait 3663 active 79 delayed 414 breakers push=closed,email=open
+t=126s  api 202:528 | /health 200 | accepted 11959 outbox_pending 5027 deliveries pend 1670 sent 4606 dead 2 provider_calls 7099 | queue wait 4703 active 40 delayed 72 breakers push=closed,email=closed
+t=127s  load finished: 11999 requests sent; answers 202:11999
+t=127s  client retried 0 failed requests with the same Idempotency-Key: -
+t=127s  api 202:36 | /health 200 | accepted 11999 outbox_pending 4967 deliveries pend 1677 sent 4661 dead 2 provider_calls 7171 | queue wait 4868 active 40 delayed 66 breakers push=closed,email=closed
+t=132s  api - | /health 200 | accepted 11999 outbox_pending 867 deliveries pend 1836 sent 5203 dead 3 provider_calls 7984 | queue wait 8676 active 40 delayed 53 breakers push=closed,email=closed
+t=137s  api - | /health 200 | accepted 11999 outbox_pending 0 deliveries pend 2103 sent 5830 dead 3 provider_calls 8964 | queue wait 9065 active 40 delayed 88 breakers push=closed,email=closed
+t=142s  api - | /health 200 | accepted 11999 outbox_pending 0 deliveries pend 2291 sent 6438 dead 3 provider_calls 9848 | queue wait 8786 active 40 delayed 73 breakers push=closed,email=closed
+t=147s  api - | /health 200 | accepted 11999 outbox_pending 0 deliveries pend 2451 sent 6967 dead 5 provider_calls 10673 | queue wait 8525 active 40 delayed 55 breakers push=closed,email=closed
+t=152s  api - | /health 200 | accepted 11999 outbox_pending 0 deliveries pend 2640 sent 7636 dead 5 provider_calls 11705 | queue wait 8201 active 40 delayed 83 breakers push=closed,email=closed
+t=158s  api - | /health 200 | accepted 11999 outbox_pending 0 deliveries pend 2548 sent 8211 dead 5 provider_calls 12592 | queue wait 7873 active 39 delayed 74 breakers push=open,email=closed
+t=163s  api - | /health 200 | accepted 11999 outbox_pending 0 deliveries pend 3015 sent 8647 dead 5 provider_calls 13303 | queue wait 7326 active 39 delayed 450 breakers push=open,email=closed
+t=168s  api - | /health 200 | accepted 11999 outbox_pending 0 deliveries pend 3653 sent 9140 dead 5 provider_calls 14076 | queue wait 7533 active 40 delayed 88 breakers push=closed,email=closed
+t=173s  api - | /health 200 | accepted 11999 outbox_pending 0 deliveries pend 3972 sent 9775 dead 5 provider_calls 15061 | queue wait 7271 active 39 delayed 74 breakers push=closed,email=closed
+t=178s  api - | /health 200 | accepted 11999 outbox_pending 0 deliveries pend 4283 sent 10489 dead 5 provider_calls 16138 | queue wait 6930 active 40 delayed 75 breakers push=closed,email=closed
+t=183s  api - | /health 200 | accepted 11999 outbox_pending 0 deliveries pend 4640 sent 11226 dead 5 provider_calls 17270 | queue wait 6603 active 40 delayed 75 breakers push=closed,email=closed
+t=188s  api - | /health 200 | accepted 11999 outbox_pending 0 deliveries pend 4979 sent 11857 dead 5 provider_calls 18258 | queue wait 6324 active 40 delayed 87 breakers push=closed,email=closed
+t=193s  api - | /health 200 | accepted 11999 outbox_pending 0 deliveries pend 5345 sent 12485 dead 5 provider_calls 19265 | queue wait 6061 active 39 delayed 88 breakers push=closed,email=closed
+t=198s  api - | /health 200 | accepted 11999 outbox_pending 0 deliveries pend 5655 sent 13140 dead 5 provider_calls 20263 | queue wait 5793 active 40 delayed 66 breakers push=closed,email=closed
+t=203s  api - | /health 200 | accepted 11999 outbox_pending 0 deliveries pend 6006 sent 13973 dead 6 provider_calls 21491 | queue wait 5414 active 40 delayed 67 breakers push=closed,email=closed
+t=208s  api - | /health 200 | accepted 11999 outbox_pending 0 deliveries pend 6205 sent 14588 dead 6 provider_calls 22433 | queue wait 5112 active 40 delayed 66 breakers push=closed,email=closed
+t=214s  api - | /health 200 | accepted 11999 outbox_pending 0 deliveries pend 5642 sent 15150 dead 7 provider_calls 23294 | queue wait 4570 active 39 delayed 136 breakers push=closed,email=closed
+t=219s  api - | /health 200 | accepted 11999 outbox_pending 0 deliveries pend 5112 sent 15679 dead 8 provider_calls 24082 | queue wait 4156 active 40 delayed 125 breakers push=closed,email=closed
+t=224s  api - | /health 200 | accepted 11999 outbox_pending 0 deliveries pend 4522 sent 16269 dead 8 provider_calls 24996 | queue wait 3803 active 39 delayed 85 breakers push=closed,email=open
+t=229s  api - | /health 200 | accepted 11999 outbox_pending 0 deliveries pend 4133 sent 16658 dead 8 provider_calls 25598 | queue wait 3286 active 40 delayed 284 breakers push=closed,email=open
+t=234s  api - | /health 200 | accepted 11999 outbox_pending 0 deliveries pend 3746 sent 17045 dead 8 provider_calls 26192 | queue wait 3174 active 40 delayed 112 breakers push=closed,email=closed
+t=239s  api - | /health 200 | accepted 11999 outbox_pending 0 deliveries pend 3279 sent 17512 dead 8 provider_calls 26930 | queue wait 2781 active 40 delayed 125 breakers push=closed,email=closed
+t=244s  api - | /health 200 | accepted 11999 outbox_pending 0 deliveries pend 2703 sent 18088 dead 8 provider_calls 27832 | queue wait 2298 active 40 delayed 150 breakers push=closed,email=closed
+t=249s  api - | /health 200 | accepted 11999 outbox_pending 0 deliveries pend 2179 sent 18610 dead 10 provider_calls 28643 | queue wait 1775 active 39 delayed 216 breakers push=closed,email=closed
+t=254s  api - | /health 200 | accepted 11999 outbox_pending 0 deliveries pend 1638 sent 19149 dead 12 provider_calls 29446 | queue wait 1343 active 39 delayed 161 breakers push=open,email=closed
+t=260s  api - | /health 200 | accepted 11999 outbox_pending 0 deliveries pend 1214 sent 19572 dead 13 provider_calls 30115 | queue wait 463 active 39 delayed 665 breakers push=open,email=closed
+t=265s  api - | /health 200 | accepted 11999 outbox_pending 0 deliveries pend 937 sent 19843 dead 19 provider_calls 30512 | queue wait 227 active 38 delayed 657 breakers push=open,email=open
+t=270s  api - | /health 200 | accepted 11999 outbox_pending 0 deliveries pend 937 sent 19843 dead 19 provider_calls 30512 | queue wait 0 active 1 delayed 921 breakers push=open,email=open
+t=275s  api - | /health 200 | accepted 11999 outbox_pending 0 deliveries pend 936 sent 19844 dead 19 provider_calls 30515 | queue wait 300 active 39 delayed 583 breakers push=open,email=closed
+t=280s  api - | /health 200 | accepted 11999 outbox_pending 0 deliveries pend 791 sent 19958 dead 50 provider_calls 30691 | queue wait 0 active 0 delayed 785 breakers push=open,email=open
+t=285s  api - | /health 200 | accepted 11999 outbox_pending 0 deliveries pend 626 sent 20122 dead 51 provider_calls 30962 | queue wait 444 active 40 delayed 135 breakers push=closed,email=open
+t=290s  api - | /health 200 | accepted 11999 outbox_pending 0 deliveries pend 209 sent 20530 dead 60 provider_calls 31567 | queue wait 0 active 7 delayed 199 breakers push=closed,email=open
+t=295s  api - | /health 200 | accepted 11999 outbox_pending 0 deliveries pend 118 sent 20610 dead 71 provider_calls 31692 | queue wait 0 active 8 delayed 109 breakers push=closed,email=open
+t=300s  api - | /health 200 | accepted 11999 outbox_pending 0 deliveries pend 45 sent 20660 dead 94 provider_calls 31767 | queue wait 0 active 3 delayed 42 breakers push=closed,email=closed
+t=305s  api - | /health 200 | accepted 11999 outbox_pending 0 deliveries pend 0 sent 20692 dead 107 provider_calls 31809 | queue wait 0 active 0 delayed 0 breakers push=closed,email=closed
+t=305s  everything finished
+time to finish: 178 s after the load ended, 221 s after the fault ended
+--- process health ---
+api: running
+relay: running
+worker-a: running
+worker-b: running
+PASS  the API process never crashed
+--- log evidence ---
+workers: breaker refused because Redis state unreadable ("Circuit breaker state unavailable, not calling the provider"): 6
+workers: breaker result not recorded ("store unavailable"): 41
+workers: BullMQ/Redis connection errors ("Delivery worker error"): 71
+workers: job errors that BullMQ will retry ("Delivery job error"): 33
+workers: deferred while a breaker was open ("breaker_open" outcomes): 6113
+workers: retries scheduled ("will retry"): 11012; dead after final attempt: 107
+relay: publish failures ("Outbox publish failed, will retry"): 132; poll failures: 0
+api: 503 database_unavailable logged: 0; idle connections dropped (no crash): 0
+  sample worker-a: {"time":"2026-12-09T15:22:48.509Z","level":"warn","message":"Circuit breaker state unavailable, not calling the provider","provider":"fake-push","name":"TimeoutError","reason":"Circuit breaker store timed out after 500 ms"}
+  sample worker-b: {"time":"2026-12-09T15:22:48.504Z","level":"warn","message":"Circuit breaker state unavailable, not calling the provider","provider":"fake-email","name":"TimeoutError","reason":"Circuit breaker store timed out after 500 ms"}
+  sample worker-a: {"time":"2026-12-09T15:23:56.644Z","level":"error","message":"Delivery worker error","name":"Error","reason":"read ECONNRESET"}
+  sample worker-b: {"time":"2026-12-09T15:23:56.645Z","level":"error","message":"Delivery worker error","name":"Error","reason":"read ECONNRESET"}
+  sample worker-a: {"time":"2026-12-09T15:23:57.295Z","level":"error","message":"Delivery job error","jobId":"177822c6-7458-496c-bb74-a01d2c6e5dfe","notificationId":"177822c6-7458-496c-bb74-a01d2c6e5dfe","name":"Error","reason":"Missing lock for job 177822c6-7458-496c-bb74-a01d2
+  sample worker-b: {"time":"2026-12-09T15:23:57.299Z","level":"error","message":"Delivery job error","jobId":"890ebdae-ab2a-48e9-a836-a9143615d59e","notificationId":"890ebdae-ab2a-48e9-a836-a9143615d59e","name":"Error","reason":"Missing lock for job 890ebdae-ab2a-48e9-a836-a9143
+  sample relay: {"time":"2026-12-09T15:22:49.910Z","level":"warn","message":"Outbox publish failed, will retry","outboxId":"584ede17-afb4-44f9-8c7d-2ac4919ea504","attempts":1,"name":"Error","reason":"Stream isn't writeable and enableOfflineQueue options is false"}
+--- checks (database only) ---
+client view: 11999 keys sent, 11999 confirmed with 202 (first try or retry)
+notifications 11999, keys with more than one notification 0
+PASS  exactly one notification per idempotency key
+delivery rows 20799, (notification, channel) pairs with more than one row 0
+PASS  exactly one deliveries row per (notification, channel)
+PASS  delivery rows match the channels the users' preferences allow  (expected 20799)
+deliveries: sent 20692, dead 107, pending 0
+PASS  every delivery ended sent or dead (none pending)
+notification statuses: delivered 11626, failed 20, no_channels 266, partially_delivered 87
+PASS  every notification has a final status  (unfinished 0)
+PASS  every outbox row was published  (not published 0)
+PASS  provider success rows per delivery <= 1 (no message really sent twice)  (max 1)
+PASS  successful provider sends equal sent deliveries  (success rows 20692, sent 20692)
+PASS  every dead delivery has its dead letter  (missing 0)
+provider calls 31809 vs deliveries 20799; by outcome: failure 9526, success 20692, timeout 1591
+PASS  every key the client got a 202 for has its notification  (confirmed 11999)
+PASS  everything finished
+RESULT: PASS
+(process logs for this drill: relay-drill-c-6xpywM in the system temp folder)
+
+=== Drill (d) Both providers fully down for 5 real minutes (started 2026-12-09T15:28:17Z) ===
+Real API (pool 10), outbox relay, 2 delivery workers (20 jobs each, FAKE_FAIL_RATE=0.3); load 100 requests/s, a new Idempotency-Key each.
+t=  6s  started API, outbox relay, worker A, worker B
+t=  7s  api - | /health 200 | accepted 0 outbox_pending 0 deliveries pend 0 sent 0 dead 0 provider_calls 0 | queue wait 0 active 0 delayed 0 breakers push=closed,email=closed
+t= 12s  api 202:522 | /health 200 | accepted 512 outbox_pending 90 deliveries pend 155 sent 496 dead 0 provider_calls 748 | queue wait 88 active 40 delayed 51 breakers push=closed,email=closed
+t= 17s  BOTH PROVIDERS SWITCHED DOWN (5 minutes)
+t= 17s  api 202:504 | /health 200 | accepted 1026 outbox_pending 116 deliveries pend 264 sent 1111 dead 0 provider_calls 1675 | queue wait 290 active 40 delayed 86 breakers push=closed,email=closed
+t= 22s  api 202:504 | /health 200 | accepted 1525 outbox_pending 128 deliveries pend 1413 sent 1127 dead 0 provider_calls 1718 | queue wait 0 active 21 delayed 853 breakers push=open,email=open
+t= 27s  api 202:507 | /health 200 | accepted 2036 outbox_pending 70 deliveries pend 2282 sent 1127 dead 0 provider_calls 1718 | queue wait 0 active 0 delayed 1357 breakers push=open,email=open
+t= 33s  api 202:471 | /health 200 | accepted 2463 outbox_pending 108 deliveries pend 2282 sent 1127 dead 0 provider_calls 1721 | queue wait 1057 active 36 delayed 661 breakers push=open,email=open
+t= 38s  api 202:609 | /health 200 | accepted 3112 outbox_pending 157 deliveries pend 2676 sent 1127 dead 0 provider_calls 1723 | queue wait 2274 active 40 delayed 68 breakers push=open,email=open
+t= 43s  api 202:478 | /health 200 | accepted 3568 outbox_pending 122 deliveries pend 3743 sent 1127 dead 0 provider_calls 1723 | queue wait 2177 active 39 delayed 654 breakers push=open,email=open
+t= 48s  api 202:566 | /health 200 | accepted 4156 outbox_pending 138 deliveries pend 3962 sent 1127 dead 0 provider_calls 1725 | queue wait 3301 active 34 delayed 110 breakers push=open,email=open
+t= 53s  api 202:507 | /health 200 | accepted 4666 outbox_pending 91 deliveries pend 5119 sent 1127 dead 0 provider_calls 1725 | queue wait 2481 active 38 delayed 1410 breakers push=open,email=open
+t= 58s  api 202:504 | /health 200 | accepted 5172 outbox_pending 127 deliveries pend 5751 sent 1127 dead 0 provider_calls 1727 | queue wait 4269 active 39 delayed 98 breakers push=open,email=open
+t= 63s  api 202:505 | /health 200 | accepted 5676 outbox_pending 110 deliveries pend 7122 sent 1127 dead 0 provider_calls 1727 | queue wait 3531 active 38 delayed 1370 breakers push=open,email=open
+t= 68s  api 202:322 | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 7618 sent 1127 dead 0 provider_calls 1729 | queue wait 5129 active 39 delayed 153 breakers push=open,email=open
+t= 73s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 8214 sent 1127 dead 0 provider_calls 1729 | queue wait 3492 active 39 delayed 1783 breakers push=open,email=open
+t= 79s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1731 | queue wait 5112 active 40 delayed 148 breakers push=open,email=open
+t= 84s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1731 | queue wait 3478 active 40 delayed 1782 breakers push=open,email=open
+t= 89s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1733 | queue wait 5150 active 40 delayed 110 breakers push=open,email=open
+t= 94s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1733 | queue wait 3409 active 39 delayed 1852 breakers push=open,email=open
+t= 99s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1736 | queue wait 5132 active 37 delayed 131 breakers push=open,email=open
+t=104s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1736 | queue wait 3558 active 39 delayed 1703 breakers push=open,email=open
+t=109s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1738 | queue wait 5195 active 37 delayed 68 breakers push=open,email=open
+t=114s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1738 | queue wait 3428 active 37 delayed 1835 breakers push=open,email=open
+t=119s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1740 | queue wait 5189 active 37 delayed 74 breakers push=open,email=open
+t=124s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1740 | queue wait 3612 active 37 delayed 1651 breakers push=open,email=open
+t=129s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1743 | queue wait 5186 active 38 delayed 76 breakers push=open,email=open
+t=134s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1743 | queue wait 3451 active 34 delayed 1815 breakers push=open,email=open
+t=139s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1745 | queue wait 5197 active 39 delayed 64 breakers push=open,email=open
+t=145s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1746 | queue wait 3799 active 39 delayed 1462 breakers push=open,email=open
+t=150s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1747 | queue wait 4906 active 35 delayed 359 breakers push=open,email=open
+t=155s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1748 | queue wait 3784 active 39 delayed 1477 breakers push=open,email=open
+t=160s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1750 | queue wait 4643 active 37 delayed 620 breakers push=open,email=open
+t=165s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1751 | queue wait 3705 active 40 delayed 1555 breakers push=open,email=open
+t=170s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1752 | queue wait 5205 active 28 delayed 67 breakers push=open,email=half_open
+t=175s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1753 | queue wait 3688 active 35 delayed 1577 breakers push=open,email=open
+t=180s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1754 | queue wait 5213 active 40 delayed 47 breakers push=open,email=half_open
+t=185s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1755 | queue wait 3964 active 36 delayed 1300 breakers push=open,email=open
+t=190s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1756 | queue wait 5217 active 37 delayed 46 breakers push=open,email=half_open
+t=195s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1757 | queue wait 3689 active 40 delayed 1571 breakers push=open,email=open
+t=200s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1758 | queue wait 5213 active 40 delayed 47 breakers push=half_open,email=half_open
+t=206s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1760 | queue wait 3828 active 39 delayed 1433 breakers push=open,email=open
+t=211s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1760 | queue wait 2062 active 38 delayed 3200 breakers push=open,email=open
+t=216s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1763 | queue wait 3871 active 36 delayed 1393 breakers push=open,email=open
+t=221s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1763 | queue wait 2877 active 34 delayed 2389 breakers push=open,email=open
+t=226s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1766 | queue wait 3864 active 38 delayed 1398 breakers push=open,email=open
+t=231s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1766 | queue wait 2045 active 38 delayed 3217 breakers push=open,email=open
+t=236s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1770 | queue wait 3931 active 35 delayed 1334 breakers push=open,email=open
+t=241s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1770 | queue wait 1973 active 40 delayed 3287 breakers push=open,email=open
+t=246s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1773 | queue wait 4107 active 39 delayed 1154 breakers push=open,email=open
+t=251s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1773 | queue wait 2784 active 39 delayed 2477 breakers push=open,email=open
+t=257s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1776 | queue wait 3920 active 35 delayed 1345 breakers push=open,email=open
+t=262s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1776 | queue wait 2169 active 36 delayed 3095 breakers push=open,email=open
+t=267s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1778 | queue wait 3928 active 40 delayed 1332 breakers push=open,email=open
+t=272s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1778 | queue wait 2098 active 37 delayed 3165 breakers push=open,email=open
+t=277s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1781 | queue wait 3780 active 40 delayed 1480 breakers push=open,email=open
+t=282s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1781 | queue wait 1956 active 38 delayed 3306 breakers push=open,email=open
+t=287s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1783 | queue wait 4447 active 39 delayed 814 breakers push=open,email=open
+t=292s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1783 | queue wait 3221 active 32 delayed 2047 breakers push=open,email=open
+t=297s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1785 | queue wait 4536 active 40 delayed 724 breakers push=open,email=open
+t=303s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1785 | queue wait 3518 active 37 delayed 1745 breakers push=open,email=open
+t=308s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1787 | queue wait 4184 active 40 delayed 1076 breakers push=open,email=open
+t=313s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1787 | queue wait 3151 active 32 delayed 2117 breakers push=open,email=open
+t=318s  BOTH PROVIDERS SWITCHED UP
+t=318s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1789 | queue wait 4207 active 40 delayed 1053 breakers push=open,email=open
+t=318s  load finished: 5999 requests sent; answers 202:5999
+t=318s  client retried 0 failed requests with the same Idempotency-Key: -
+t=318s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1789 | queue wait 4201 active 39 delayed 1060 breakers push=open,email=open
+t=323s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 9272 sent 1127 dead 0 provider_calls 1789 | queue wait 3262 active 39 delayed 1999 breakers push=open,email=open
+t=328s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 8878 sent 1521 dead 0 provider_calls 2406 | queue wait 4806 active 40 delayed 430 breakers push=closed,email=open
+t=334s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 8485 sent 1914 dead 0 provider_calls 3020 | queue wait 4421 active 40 delayed 704 breakers push=closed,email=open
+t=339s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 8177 sent 2222 dead 0 provider_calls 3471 | queue wait 4878 active 38 delayed 66 breakers push=open,email=closed
+t=344s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 7823 sent 2576 dead 0 provider_calls 4018 | queue wait 4510 active 35 delayed 328 breakers push=open,email=closed
+t=349s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 7334 sent 3065 dead 0 provider_calls 4772 | queue wait 4272 active 37 delayed 564 breakers push=open,email=closed
+t=354s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 6837 sent 3562 dead 0 provider_calls 5541 | queue wait 3757 active 40 delayed 946 breakers push=open,email=closed
+t=359s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 6163 sent 4236 dead 0 provider_calls 6573 | queue wait 4456 active 40 delayed 79 breakers push=closed,email=closed
+t=364s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 5575 sent 4824 dead 0 provider_calls 7462 | queue wait 4212 active 40 delayed 57 breakers push=closed,email=open
+t=369s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 5200 sent 5199 dead 0 provider_calls 8025 | queue wait 3394 active 35 delayed 768 breakers push=closed,email=open
+t=374s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 4790 sent 5609 dead 0 provider_calls 8644 | queue wait 3882 active 40 delayed 40 breakers push=closed,email=closed
+t=379s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 4121 sent 6278 dead 0 provider_calls 9670 | queue wait 3547 active 40 delayed 83 breakers push=closed,email=closed
+t=384s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 3663 sent 6736 dead 0 provider_calls 10404 | queue wait 3121 active 40 delayed 53 breakers push=closed,email=open
+t=389s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 3188 sent 7211 dead 0 provider_calls 11114 | queue wait 2427 active 40 delayed 371 breakers push=closed,email=open
+t=395s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 2998 sent 7400 dead 1 provider_calls 11384 | queue wait 1908 active 39 delayed 836 breakers push=open,email=open
+t=400s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 2998 sent 7400 dead 1 provider_calls 11384 | queue wait 352 active 36 delayed 2395 breakers push=open,email=open
+t=405s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 2652 sent 7746 dead 1 provider_calls 11942 | queue wait 2333 active 40 delayed 111 breakers push=open,email=closed
+t=410s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 2192 sent 8206 dead 1 provider_calls 12659 | queue wait 1880 active 40 delayed 100 breakers push=open,email=closed
+t=415s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 1723 sent 8675 dead 1 provider_calls 13377 | queue wait 1498 active 39 delayed 122 breakers push=closed,email=closed
+t=420s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 1191 sent 9207 dead 1 provider_calls 14145 | queue wait 986 active 40 delayed 121 breakers push=closed,email=open
+t=425s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 1104 sent 9294 dead 1 provider_calls 14257 | queue wait 0 active 0 delayed 1078 breakers push=open,email=open
+t=430s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 844 sent 9554 dead 1 provider_calls 14678 | queue wait 401 active 40 delayed 377 breakers push=open,email=closed
+t=436s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 389 sent 10004 dead 6 provider_calls 15383 | queue wait 146 active 36 delayed 204 breakers push=closed,email=open
+t=441s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 334 sent 10056 dead 9 provider_calls 15457 | queue wait 0 active 4 delayed 327 breakers push=closed,email=open
+t=446s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 173 sent 10213 dead 13 provider_calls 15694 | queue wait 16 active 40 delayed 115 breakers push=closed,email=closed
+t=451s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 101 sent 10268 dead 30 provider_calls 15758 | queue wait 0 active 0 delayed 101 breakers push=closed,email=open
+t=456s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 101 sent 10268 dead 30 provider_calls 15758 | queue wait 0 active 0 delayed 101 breakers push=closed,email=open
+t=461s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 100 sent 10269 dead 30 provider_calls 15760 | queue wait 0 active 0 delayed 100 breakers push=closed,email=open
+t=466s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 100 sent 10269 dead 30 provider_calls 15760 | queue wait 0 active 0 delayed 100 breakers push=closed,email=open
+t=471s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 51 sent 10313 dead 35 provider_calls 15826 | queue wait 0 active 1 delayed 50 breakers push=closed,email=closed
+t=476s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 25 sent 10335 dead 39 provider_calls 15871 | queue wait 0 active 0 delayed 25 breakers push=closed,email=open
+t=481s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 25 sent 10335 dead 39 provider_calls 15871 | queue wait 0 active 0 delayed 25 breakers push=closed,email=open
+t=486s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 25 sent 10335 dead 39 provider_calls 15872 | queue wait 0 active 0 delayed 25 breakers push=closed,email=open
+t=491s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 25 sent 10335 dead 39 provider_calls 15872 | queue wait 0 active 0 delayed 25 breakers push=closed,email=open
+t=496s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 24 sent 10335 dead 40 provider_calls 15873 | queue wait 0 active 0 delayed 24 breakers push=closed,email=open
+t=501s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 24 sent 10335 dead 40 provider_calls 15873 | queue wait 0 active 0 delayed 24 breakers push=closed,email=open
+t=506s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 5 sent 10349 dead 45 provider_calls 15894 | queue wait 0 active 1 delayed 4 breakers push=closed,email=closed
+t=511s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 1 sent 10350 dead 48 provider_calls 15897 | queue wait 0 active 0 delayed 1 breakers push=closed,email=closed
+t=516s  api - | /health 200 | accepted 5999 outbox_pending 0 deliveries pend 0 sent 10351 dead 48 provider_calls 15898 | queue wait 0 active 0 delayed 0 breakers push=closed,email=closed
+t=516s  everything finished
+time to finish: 198 s after the load ended, 198 s after the fault ended
+--- process health ---
+api: running
+relay: running
+worker-a: running
+worker-b: running
+PASS  the API process never crashed
+--- log evidence ---
+workers: breaker refused because Redis state unreadable ("Circuit breaker state unavailable, not calling the provider"): 0
+workers: breaker result not recorded ("store unavailable"): 0
+workers: BullMQ/Redis connection errors ("Delivery worker error"): 0
+workers: job errors that BullMQ will retry ("Delivery job error"): 0
+workers: deferred while a breaker was open ("breaker_open" outcomes): 165689
+workers: retries scheduled ("will retry"): 5499; dead after final attempt: 48
+relay: publish failures ("Outbox publish failed, will retry"): 0; poll failures: 0
+api: 503 database_unavailable logged: 0; idle connections dropped (no crash): 0
+dead deliveries by last error and attempts: 4 x [TimeoutError: fake-email send timed out after 2000 ms] after 5 attempts; 2 x [TimeoutError: fake-push send timed out after 2000 ms] after 5 attempts; 2 x [ProviderError: fake-email: rejected the email message for user-0036] after 5 attempts; 1 x [ProviderError: fake-email: rejected the email message for user-0254] after 5 attempts; 1 x [ProviderError: fake-email: rejected the email message for user-0310] after 5 attempts
+deliveries sent only after 1 or more retries: 3615; dead letters: 48
+--- checks (database only) ---
+client view: 5999 keys sent, 5999 confirmed with 202 (first try or retry)
+notifications 5999, keys with more than one notification 0
+PASS  exactly one notification per idempotency key
+delivery rows 10399, (notification, channel) pairs with more than one row 0
+PASS  exactly one deliveries row per (notification, channel)
+PASS  delivery rows match the channels the users' preferences allow  (expected 10399)
+deliveries: sent 10351, dead 48, pending 0
+PASS  every delivery ended sent or dead (none pending)
+notification statuses: delivered 5818, failed 4, no_channels 133, partially_delivered 44
+PASS  every notification has a final status  (unfinished 0)
+PASS  every outbox row was published  (not published 0)
+PASS  provider success rows per delivery <= 1 (no message really sent twice)  (max 1)
+PASS  successful provider sends equal sent deliveries  (success rows 10351, sent 10351)
+PASS  every dead delivery has its dead letter  (missing 0)
+provider calls 15898 vs deliveries 10399; by outcome: failure 4800, success 10351, timeout 747
+PASS  every key the client got a 202 for has its notification  (confirmed 5999)
+PASS  everything finished
+RESULT: PASS
+(process logs for this drill: relay-drill-d-37ylhd in the system temp folder)
+
+=== Drill (e) Stop Postgres for 30 seconds during load (started 2026-12-09T15:37:50Z) ===
+Real API (pool 10), outbox relay, 2 delivery workers (20 jobs each, FAKE_FAIL_RATE=0.3); load 100 requests/s, a new Idempotency-Key each.
+t=  6s  started API, outbox relay, worker A, worker B
+t=  7s  api - | /health 200 | accepted 0 outbox_pending 0 deliveries pend 0 sent 0 dead 0 provider_calls 0 | queue wait 0 active 0 delayed 0 breakers push=closed,email=closed
+t= 12s  api 202:523 | /health 200 | accepted 518 outbox_pending 221 deliveries pend 153 sent 354 dead 0 provider_calls 602 | queue wait 126 active 40 delayed 59 breakers push=closed,email=closed
+t= 17s  api 202:506 | /health 200 | accepted 1026 outbox_pending 163 deliveries pend 282 sent 957 dead 0 provider_calls 1514 | queue wait 359 active 39 delayed 84 breakers push=closed,email=closed
+t= 22s  api 202:504 | /health 200 | accepted 1530 outbox_pending 127 deliveries pend 350 sent 1475 dead 0 provider_calls 2308 | queue wait 612 active 39 delayed 65 breakers push=closed,email=closed
+t= 27s  api 202:504 | /health 200 | accepted 2036 outbox_pending 89 deliveries pend 436 sent 1996 dead 0 provider_calls 3138 | queue wait 806 active 40 delayed 68 breakers push=closed,email=closed
+t= 35s  POSTGRES STOPPED
+t= 39s  api 202:503 503:278 | /health 503 | db: DOWN | queue wait 941 active 40 delayed 237 breakers push=open,email=open
+t= 44s  api 503:912 | /health 503 | db: DOWN | queue wait 220 active 40 delayed 958 breakers push=open,email=open
+t= 49s  api 503:502 | /health 503 | db: DOWN | queue wait 19 active 40 delayed 1159 breakers push=open,email=open
+t= 54s  api 503:506 | /health 503 | db: DOWN | queue wait 0 active 0 delayed 1218 breakers push=open,email=open
+t= 59s  api 503:502 | /health 503 | db: DOWN | queue wait 0 active 0 delayed 1218 breakers push=open,email=open
+t= 66s  POSTGRES STARTED (healthy)
+t= 68s  api 202:242 503:500 | /health 200 | accepted 2620 outbox_pending 47 deliveries pend 602 sent 2561 dead 0 provider_calls 4041 | queue wait 0 active 30 delayed 1219 breakers push=half_open,email=closed
+t= 73s  api 202:675 | /health 200 | accepted 3450 outbox_pending 322 deliveries pend 729 sent 3081 dead 0 provider_calls 4866 | queue wait 1249 active 40 delayed 269 breakers push=closed,email=closed
+t= 78s  api 202:527 | /health 200 | accepted 3980 outbox_pending 86 deliveries pend 816 sent 3611 dead 0 provider_calls 5679 | queue wait 1942 active 40 delayed 59 breakers push=closed,email=closed
+t= 84s  api 202:532 | /health 200 | accepted 4511 outbox_pending 147 deliveries pend 928 sent 4075 dead 1 provider_calls 6430 | queue wait 2211 active 40 delayed 68 breakers push=closed,email=closed
+t= 89s  api 202:534 | /health 200 | accepted 5044 outbox_pending 96 deliveries pend 976 sent 4563 dead 1 provider_calls 7177 | queue wait 2474 active 40 delayed 69 breakers push=closed,email=closed
+t= 94s  api 202:534 | /health 200 | accepted 5580 outbox_pending 149 deliveries pend 1147 sent 5105 dead 1 provider_calls 8044 | queue wait 2767 active 40 delayed 68 breakers push=closed,email=closed
+t= 97s  load finished: 9000 requests sent; answers 202:5800 503:3200
+t=181s  client retried 3200 failed requests with the same Idempotency-Key: 202:3200
+t=181s  api 202:216 | /health 200 | accepted 9000 outbox_pending 15 deliveries pend 93 sent 13085 dead 59 provider_calls 20305 | queue wait 0 active 17 delayed 73 breakers push=closed,email=closed
+t=186s  api - | /health 200 | accepted 9000 outbox_pending 0 deliveries pend 21 sent 13168 dead 63 provider_calls 20415 | queue wait 0 active 1 delayed 19 breakers push=closed,email=closed
+t=191s  api - | /health 200 | accepted 9000 outbox_pending 0 deliveries pend 2 sent 13182 dead 68 provider_calls 20434 | queue wait 0 active 0 delayed 2 breakers push=closed,email=closed
+t=196s  api - | /health 200 | accepted 9000 outbox_pending 0 deliveries pend 1 sent 13183 dead 68 provider_calls 20435 | queue wait 0 active 0 delayed 1 breakers push=closed,email=closed
+t=201s  api - | /health 200 | accepted 9000 outbox_pending 0 deliveries pend 0 sent 13184 dead 68 provider_calls 20436 | queue wait 0 active 0 delayed 0 breakers push=closed,email=closed
+t=201s  everything finished
+time to finish: 105 s after the load ended, 135 s after the fault ended
+--- process health ---
+api: running
+relay: running
+worker-a: running
+worker-b: running
+PASS  the API process never crashed
+--- log evidence ---
+workers: breaker refused because Redis state unreadable ("Circuit breaker state unavailable, not calling the provider"): 0
+workers: breaker result not recorded ("store unavailable"): 0
+workers: BullMQ/Redis connection errors ("Delivery worker error"): 0
+workers: job errors that BullMQ will retry ("Delivery job error"): 6090
+workers: deferred while a breaker was open ("breaker_open" outcomes): 246
+workers: retries scheduled ("will retry"): 7142; dead after final attempt: 68
+relay: publish failures ("Outbox publish failed, will retry"): 0; poll failures: 9
+api: 503 database_unavailable logged: 3200; idle connections dropped (no crash): 9
+  sample worker-a: {"time":"2026-12-09T15:38:23.669Z","level":"error","message":"Delivery job error","jobId":"93bd8439-868a-4754-a43e-7e34f1fabebc","notificationId":"93bd8439-868a-4754-a43e-7e34f1fabebc","name":"error","reason":"terminating connection due to administrator comman
+  sample worker-b: {"time":"2026-12-09T15:38:23.689Z","level":"error","message":"Delivery job error","jobId":"47d86300-a17f-4b7e-b3ec-12d0b482be21","notificationId":"47d86300-a17f-4b7e-b3ec-12d0b482be21","name":"error","reason":"terminating connection due to administrator comman
+  sample api: {"time":"2026-12-09T15:38:26.031Z","level":"warn","message":"Database unavailable","requestId":"756298bb-36ef-43fc-81bf-ec70b14b4893","name":"Error","reason":"Connection terminated unexpectedly"}
+  sample api: {"time":"2026-12-09T15:38:23.666Z","level":"warn","message":"Database connection lost (idle connection dropped)","name":"error","reason":"terminating connection due to administrator command"}
+--- checks (database only) ---
+client view: 9000 keys sent, 9000 confirmed with 202 (first try or retry)
+notifications 9000, keys with more than one notification 0
+PASS  exactly one notification per idempotency key
+delivery rows 13252, (notification, channel) pairs with more than one row 0
+PASS  exactly one deliveries row per (notification, channel)
+PASS  delivery rows match the channels the users' preferences allow  (expected 13252)
+deliveries: sent 13184, dead 68, pending 0
+PASS  every delivery ended sent or dead (none pending)
+notification statuses: delivered 8803, failed 20, no_channels 129, partially_delivered 48
+PASS  every notification has a final status  (unfinished 0)
+PASS  every outbox row was published  (not published 0)
+PASS  provider success rows per delivery <= 1 (no message really sent twice)  (max 1)
+PASS  successful provider sends equal sent deliveries  (success rows 13184, sent 13184)
+PASS  every dead delivery has its dead letter  (missing 0)
+provider calls 20436 vs deliveries 13252; by outcome: duplicate 12, failure 6230, success 13184, timeout 1010
+PASS  every key the client got a 202 for has its notification  (confirmed 9000)
+PASS  everything finished
+RESULT: PASS
+(process logs for this drill: relay-drill-e-pDyDfD in the system temp folder)
+
+### Reading the drills: did the design hold?
+(a) Worker killed mid-run: YES. 6,000/6,000 accepted; 10,401 deliveries, 0 pending, max 1 real send; 2 repeat
+    calls after the kill were answered "duplicate". Done 61 s after the load.
+(b) 50% provider failures: YES. 527 of 10,401 deliveries dead (5.1%; expected 0.55^5 = 5.0% with 50% failures +
+    5% timeouts), each after 5 attempts with a dead letter; 5,258 sent only after retries; 22,099 provider calls.
+    Done 234 s after the load. The breakers opened often, causing 33,065 short "breaker open" job re-runs.
+(c) Redis down 60 s: YES. Every request answered 202 during the outage (~100/s); /health stayed 200; the outbox
+    grew from 0 to 6,113; provider calls froze at 2,601 (FAIL CLOSED: no provider call while Redis was down).
+    Log lines: workers could not fetch jobs ("Delivery worker error ... read ECONNRESET", 71); the breaker refused
+    jobs already in hand ("Circuit breaker state unavailable, not calling the provider ... timed out after
+    500 ms", 6); the relay kept rows pending ("Outbox publish failed ... Stream isn't writeable and
+    enableOfflineQueue options is false", 132); 33 jobs that lost their BullMQ lock were retried by BullMQ.
+    Caught up 221 s after Redis returned. 11,999/11,999 accepted, 0 duplicates.
+(d) Providers down 5 minutes: YES. While down (t=17 s to 318 s) provider calls went 1,718 -> 1,785 (67 calls in
+    5 minutes, about one test call per provider every 8 s); 0 deliveries died during the outage; all 9,272
+    waiting deliveries were sent after recovery. 48 died, all AFTER recovery, each after 5 attempts, from the
+    normal 30% random failure rate (last errors: timeouts and rejections), about the expected 0.5%.
+    Note: the "load finished" line shows t=318 s, but the load really ended at about t=66 s (the runner waits
+    for the fault to end first). Limit seen: 165,689 "breaker open" job re-runs (waiting jobs wake together).
+(e) Postgres down 30 s: YES. 3,200 clean 503 answers during the outage; /health said 503; the API never crashed
+    (9 dropped connections logged). After restart the client retried all 3,200 keys with the same key: all
+    202, none had been saved twice (9,000 notifications for 9,000 keys). 6,090 worker job errors were retried by
+    BullMQ. Limit seen: the breakers OPENED during the outage although the providers were fine, because the
+    fake provider writes its call log to the database, so a database error inside a send counts as a
+    provider failure. Nothing was lost or doubled.
+
+Secret scan of all 21 process logs from the five drills (API key, DATABASE_URL): none found
