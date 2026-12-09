@@ -3,6 +3,7 @@ import type { ErrorRequestHandler, NextFunction, Request, RequestHandler, Respon
 import { z } from "zod";
 import type { Client, ClientStore } from "../domain/notifications.js";
 import { hashApiKey } from "../lib/api-key.js";
+import { isDatabaseUnavailable } from "../lib/db-errors.js";
 import { describeError } from "../lib/errors.js";
 import { logger } from "../lib/logger.js";
 import { HttpError } from "./http-error.js";
@@ -116,6 +117,17 @@ export function errorHandler(): ErrorRequestHandler {
       const status = typeof bodyError.status === "number" ? bodyError.status : 400;
       res.status(status).json({
         error: { code: "invalid_body", message: "Request body is not valid JSON or is too large", requestId },
+      });
+      return;
+    }
+
+    // The database is down or unreachable: a clean "try again later", not a crash or a 500.
+    // Safe for clients to retry with the same Idempotency-Key.
+    if (isDatabaseUnavailable(error)) {
+      logger.warn("Database unavailable", { requestId, ...describeError(error) });
+      res.setHeader("Retry-After", "5");
+      res.status(503).json({
+        error: { code: "database_unavailable", message: "Temporarily unavailable, please retry", requestId },
       });
       return;
     }
