@@ -38,10 +38,13 @@ class FakeNotifications implements NotificationStore {
   outboxRows = 0;
   /** Makes accept() slow, to simulate a busy database. */
   delayMs = 0;
+  /** Makes accept() throw, to simulate the database failing. */
+  failWith: Error | null = null;
   private nextId = 1;
 
   async accept(input: AcceptInput): Promise<AcceptResult> {
     if (this.delayMs > 0) await new Promise((resolve) => setTimeout(resolve, this.delayMs));
+    if (this.failWith) throw this.failWith;
     const key = `${input.clientId}|${input.idempotencyKey}`;
     const existing = this.saved.get(key);
     if (existing) {
@@ -155,6 +158,7 @@ beforeEach(() => {
   notifications.saved.clear();
   notifications.outboxRows = 0;
   notifications.delayMs = 0;
+  notifications.failWith = null;
   deadLetters.retried.clear();
   published.length = 0;
   databaseUp = true;
@@ -276,6 +280,25 @@ describe("POST /v1/notifications", () => {
     expect(res.status).toBe(400);
     expect((await readJson(res)).error?.code).toBe("validation_failed");
     expect(notifications.saved.size).toBe(0);
+  });
+
+  it("returns a clean 503 with Retry-After when the database is down (added in Phase 5b)", async () => {
+    // The real error Postgres sends when it is stopped (seen in the Phase 5b check).
+    notifications.failWith = Object.assign(new Error("terminating connection due to administrator command"), {
+      code: "57P01",
+      severity: "FATAL",
+    });
+    const res = await post(validBody);
+    expect(res.status).toBe(503);
+    expect(res.headers.get("retry-after")).toBe("5");
+    expect((await readJson(res)).error?.code).toBe("database_unavailable");
+  });
+
+  it("still returns 500 for an error that is not an outage (added in Phase 5b)", async () => {
+    notifications.failWith = new TypeError("Cannot read properties of undefined");
+    const res = await post(validBody);
+    expect(res.status).toBe(500);
+    expect((await readJson(res)).error?.code).toBe("internal_error");
   });
 
   it("returns 400 for a body that is not JSON", async () => {
