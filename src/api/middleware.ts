@@ -36,18 +36,25 @@ export function requestLogger(): RequestHandler {
     res.setHeader("X-Request-Id", requestId);
 
     const started = process.hrtime.bigint();
-    res.on("finish", () => {
+    // "close" fires for EVERY request: after a normal finish, and also when the client
+    // hangs up first ("finish" never fires then). Logging on "finish" missed those: the
+    // Phase 5a load test found thousands of saved notifications with no log line.
+    res.on("close", () => {
       const durationMs = Number(process.hrtime.bigint() - started) / 1e6;
       // Route pattern (e.g. /v1/notifications/:id), never the raw URL, so IDs and
       // query strings stay out of the logs.
       const mountPath = locals(res).mountPath ?? req.baseUrl;
       const routePath = req.route ? String(req.route.path) : "";
       const route = req.route ? (routePath === "/" && mountPath ? mountPath : `${mountPath}${routePath}`) : "unmatched";
+      const completed = res.writableFinished;
       logger.info("request", {
         requestId,
         method: req.method,
         route,
-        status: res.statusCode,
+        // A client that hung up never received a status; its work may still finish later
+        // (a notification can still be saved; a retry with the same key gets it back).
+        status: completed ? res.statusCode : null,
+        result: completed ? "completed" : "client_closed",
         durationMs: Math.round(durationMs * 10) / 10,
         clientId: locals(res).client?.id,
       });
