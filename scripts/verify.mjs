@@ -13,6 +13,7 @@ const npmCommand = process.platform === "win32" ? "npm.cmd" : "npm";
 
 const settingsKeys = [
   "PORT",
+  "API_DB_POOL_SIZE",
   "DATABASE_URL",
   "REDIS_URL",
   "POSTGRES_USER",
