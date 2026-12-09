@@ -22,7 +22,7 @@ function main(): void {
     process.exit(1);
   }
 
-  const pool = createPool(config.DATABASE_URL);
+  const pool = createPool(config.DATABASE_URL, config.API_DB_POOL_SIZE);
   // Fail fast while Redis is down, so /health answers at once instead of waiting.
   const redis = new Redis(config.REDIS_URL, { maxRetriesPerRequest: 1, enableOfflineQueue: false });
   redis.on("error", () => undefined); // reconnects on its own; /health reports the outage
@@ -37,6 +37,7 @@ function main(): void {
     checkDatabase: async () => {
       await pool.query("SELECT 1");
     },
+    poolStats: () => ({ size: pool.totalCount, max: config.API_DB_POOL_SIZE, idle: pool.idleCount, waiting: pool.waitingCount }),
     readBreakers: async () =>
       Object.fromEntries(await Promise.all(PROVIDERS.map(async (p) => [p, await breakerStore.get(p)] as const))),
   });

@@ -16,6 +16,11 @@ export type AppDeps = {
   checkDatabase: () => Promise<void>;
   /** Circuit breaker state per provider (read from Redis); rejects if Redis is unreachable. */
   readBreakers: () => Promise<Record<string, BreakerState>>;
+  /**
+   * The API's database connection pool right now. "waiting" = requests queued for a free
+   * connection: the first sign the pool, not Postgres itself, is the bottleneck.
+   */
+  poolStats: () => { size: number; max: number; idle: number; waiting: number };
 };
 
 // Builds the Express app without starting it, so tests can pass in fake stores.
@@ -25,13 +30,21 @@ export function createApp(deps: AppDeps): Express {
   app.use(requestLogger());
   app.use(express.json({ limit: "100kb" }));
 
+  // Pool numbers only, with no database or Redis call, so it still answers while every
+  // pooled connection is busy (/health itself has to wait for a connection to check the DB).
+  app.get("/health/pool", (_req, res) => {
+    res.json(deps.poolStats());
+  });
+
   app.get("/health", async (_req, res) => {
+    const dbPool = deps.poolStats(); // read before waiting on the database check
     const [database, breakers] = await Promise.allSettled([deps.checkDatabase(), deps.readBreakers()]);
     // Only the database decides up/down: without Redis the API still accepts
     // notifications (they wait safely in the outbox).
     res.status(database.status === "fulfilled" ? 200 : 503).json({
       status: database.status === "fulfilled" ? "ok" : "unavailable",
       database: database.status === "fulfilled" ? "ok" : "down",
+      dbPool,
       breakers:
         breakers.status === "fulfilled"
           ? Object.fromEntries(

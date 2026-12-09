@@ -10,6 +10,9 @@ const databaseSchema = z.object({
 
 const apiSchema = databaseSchema.extend({
   PORT: z.coerce.number().int().min(1).max(65535).default(3200),
+  // Database connections the API may hold. Postgres allows 100 in total, shared with
+  // the outbox relay and the delivery workers. Tunable for load tests.
+  API_DB_POOL_SIZE: z.coerce.number().int().min(1).max(80).default(10),
   REDIS_URL: z.string().min(1, "REDIS_URL is required"),
 });
 
