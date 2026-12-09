@@ -36,9 +36,12 @@ class FakeClients implements ClientStore {
 class FakeNotifications implements NotificationStore {
   saved = new Map<string, { input: AcceptInput; id: string; createdAt: Date }>();
   outboxRows = 0;
+  /** Makes accept() slow, to simulate a busy database. */
+  delayMs = 0;
   private nextId = 1;
 
   async accept(input: AcceptInput): Promise<AcceptResult> {
+    if (this.delayMs > 0) await new Promise((resolve) => setTimeout(resolve, this.delayMs));
     const key = `${input.clientId}|${input.idempotencyKey}`;
     const existing = this.saved.get(key);
     if (existing) {
@@ -133,6 +136,7 @@ beforeAll(async () => {
     checkDatabase: async () => {
       if (!databaseUp) throw new Error("down");
     },
+    poolStats: () => ({ size: 3, max: 10, idle: 2, waiting: 0 }),
     readBreakers: async () => {
       if (!redisUp) throw new Error("redis down");
       return breakerStates;
@@ -150,6 +154,7 @@ afterAll(async () => {
 beforeEach(() => {
   notifications.saved.clear();
   notifications.outboxRows = 0;
+  notifications.delayMs = 0;
   deadLetters.retried.clear();
   published.length = 0;
   databaseUp = true;
@@ -306,6 +311,37 @@ describe("GET /v1/notifications/:id", () => {
   });
 });
 
+describe("request logging when the client hangs up (found by the Phase 5a load test)", () => {
+  it("still logs the request, as client_closed with no status, and the work still finishes", async () => {
+    notifications.delayMs = 300; // a slow database
+    const lines: string[] = [];
+    const spy = vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+      lines.push(String(chunk));
+      return true;
+    });
+    try {
+      const res = fetch(`${baseUrl}/v1/notifications`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${API_KEY_A}`, "idempotency-key": "hang-up" },
+        body: JSON.stringify(validBody),
+        signal: AbortSignal.timeout(50), // the client gives up long before the 300 ms answer
+      });
+      await expect(res).rejects.toThrow();
+      await new Promise((resolve) => setTimeout(resolve, 450));
+    } finally {
+      spy.mockRestore();
+    }
+    const logged = lines
+      .filter((l) => l.includes('"message":"request"'))
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(logged).toContainEqual(
+      expect.objectContaining({ route: "/v1/notifications", status: null, result: "client_closed", clientId: CLIENT_A.id }),
+    );
+    // The client never heard back, but the notification was saved; a retry with the same key gets it.
+    expect([...notifications.saved.keys()]).toContain(`${CLIENT_A.id}|hang-up`);
+  });
+});
+
 describe("request logging", () => {
   it("logs one line per request with request id, route pattern, status, and client, but no key", async () => {
     const lines: string[] = [];
@@ -324,7 +360,7 @@ describe("request logging", () => {
       .filter((l) => l.includes('"message":"request"'))
       .map((l) => JSON.parse(l) as Record<string, unknown>);
     expect(logged.map((l) => l.route)).toEqual(["/v1/notifications", "/v1/notifications/:id"]);
-    expect(logged[0]).toMatchObject({ method: "POST", status: 202, clientId: CLIENT_A.id });
+    expect(logged[0]).toMatchObject({ method: "POST", status: 202, result: "completed", clientId: CLIENT_A.id });
     expect(typeof logged[0]?.requestId).toBe("string");
     expect(typeof logged[0]?.durationMs).toBe("number");
     expect(lines.join("")).not.toContain(API_KEY_A);
@@ -338,11 +374,19 @@ describe("GET /health", () => {
     expect((await fetch(`${baseUrl}/health`)).status).toBe(503);
   });
 
+  it("GET /health/pool returns only the pool numbers, without touching the database (added in Phase 5a)", async () => {
+    databaseUp = false; // still answers: it never calls the database
+    const res = await fetch(`${baseUrl}/health/pool`);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ size: 3, max: 10, idle: 2, waiting: 0 });
+  });
+
   it("shows each provider's circuit breaker state", async () => {
     const body = (await (await fetch(`${baseUrl}/health`)).json()) as Record<string, unknown>;
     expect(body).toEqual({
       status: "ok",
       database: "ok",
+      dbPool: { size: 3, max: 10, idle: 2, waiting: 0 },
       breakers: {
         "fake-push": { state: "open", failuresInARow: 0, openUntil: "2026-12-08T10:00:10.000Z" },
         "fake-email": { state: "closed", failuresInARow: 2, openUntil: null },
