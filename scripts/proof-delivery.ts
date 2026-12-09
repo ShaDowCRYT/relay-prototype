@@ -18,7 +18,7 @@ import { createPool } from "../src/db/pool.js";
 import { hashApiKey } from "../src/lib/api-key.js";
 import { fakeProviderSwitchAllowed, loadConfig, loadDeliveryWorkerConfig, loadNodeEnv, loadSeedConfig } from "../src/lib/config.js";
 import { RedisBreakerStore } from "../src/lib/redis-breaker-store.js";
-import { DELIVERY_JOB, DELIVERY_QUEUE, JOB_RETENTION } from "../src/workers/delivery-queue.js";
+import { DELIVERY_JOB, DELIVERY_QUEUE, JOB_RETENTION, JOB_RETRY } from "../src/workers/delivery-queue.js";
 
 const config = loadConfig();
 const { RELAY_DEV_API_KEY } = loadSeedConfig();
@@ -95,7 +95,7 @@ async function republish(total: number) {
     // A NEW job id per notification: this is what happens once BullMQ has removed the
     // old job (after 1 day), so the jobId filter cannot help. Only the database can.
     await queue.addBulk(
-      rows.map(({ id }) => ({ name: DELIVERY_JOB, data: { notificationId: id }, opts: { jobId: `${id}-again`, ...JOB_RETENTION } })),
+      rows.map(({ id }) => ({ name: DELIVERY_JOB, data: { notificationId: id }, opts: { jobId: `${id}-again`, ...JOB_RETENTION, ...JOB_RETRY } })),
     );
   });
   out(`Re-published ${rows.length} already-processed notifications with new job ids.`);
