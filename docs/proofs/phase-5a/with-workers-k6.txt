@@ -1,0 +1,19 @@
+k6 accept-peak: PEAK_RPS=5800, run with-workers, 200 s
+requests 78687 (393.3/s average), dropped (not sent on time) 505812
+errors 94.53%, checks passed 5.47%
+latency p50 0.0 ms p95 10000.5 ms p99 13452.2 ms max 16598.8 ms
+per band (target rate when sent): requests, p50 / p95 / p99
+  warmup        1498  67.5 ms / 159.7 ms / 224.9 ms
+  to500         1524  2774.1 ms / 5870.8 ms / 6206.6 ms
+  500-1000      1869  8915.9 ms / 10063.2 ms / 10240.0 ms
+  1000-2000     5425  10944.5 ms / 15934.7 ms / 16482.1 ms
+  2000-3500    12732  0.0 ms / 0.0 ms / 0.0 ms
+  3500-peak    25169  0.0 ms / 0.0 ms / 0.0 ms
+  hold         19262  0.0 ms / 0.0 ms / 0.0 ms
+  rampdown     11208  0.0 ms / 0.0 ms / 0.0 ms
+  constant         0  0.0 ms / 0.0 ms / 0.0 ms
+thresholds:
+  FAIL  http_req_duration p(95)<200
+  FAIL  http_req_failed rate<0.01
+  FAIL  dropped_iterations count<1
+  FAIL  checks rate>0.99

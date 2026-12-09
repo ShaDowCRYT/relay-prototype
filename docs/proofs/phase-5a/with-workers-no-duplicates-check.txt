@@ -1,0 +1,19 @@
+notifications 8464, delivery rows 14897, provider calls 22869
+PASS  no duplicate delivery rows: one per (notification, channel)  (rows 14897, distinct 14897)
+PASS  delivery rows match the channels each user's preferences allow  (expected 14897)
+notification statuses: delivered 8209, failed 9, no_channels 169, partially_delivered 77
+PASS  every notification reached a final status  (unfinished 0)
+PASS  users with every channel off got no_channels and no deliveries  (no_channels 169, expected 169)
+deliveries: sent 14810, dead 87, pending 0
+PASS  every delivery ended sent or dead; none stuck pending  (pending 0, other 0)
+provider calls by outcome: failure 6884, success 14810, timeout 1175
+PASS  no delivery was ever really sent twice (max successful provider sends per delivery = 1)  (max 1)
+PASS  every 'sent' delivery has exactly one successful provider send  (bad 0)
+PASS  every 'sent' delivery stores the provider's real message id  (mismatch 0)
+sent only after one or more retries: 5188
+PASS  every 'dead' delivery has zero successful sends  (bad 0)
+PASS  every 'dead' delivery used all 5 attempts  (bad 0)
+PASS  every 'dead' delivery has exactly one open dead letter, and no other row has one  (dead without letter 0, letter without dead 0)
+deliveries the provider answered 'duplicate' (a repeat call was refused): 0
+PASS  each of those is 'sent' with exactly one real send  (0 of 0)
+RESULT: PASS

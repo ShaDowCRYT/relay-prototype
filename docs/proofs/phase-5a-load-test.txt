@@ -1,0 +1,116 @@
+Phase 5a load test report (k6), 2026-12-09
+=========================================
+
+Machine: one Windows laptop, Intel i7-6820HQ (4 cores / 8 threads), 16 GB RAM. Postgres 17 and Redis 7 in
+Docker Desktop (WSL2 VM). k6, the API, the outbox relay and the workers all run on the same laptop.
+Script: load-tests/accept-peak.js (POST /v1/notifications, new Idempotency-Key every request).
+Design peak: 5,800 requests/s (DESIGN.md 2.1). Plan: warm-up 30 s at 50/s, ramp 120 s to 5,800/s, hold
+30 s, ramp-down 20 s. Thresholds: errors < 1%, p95 < 200 ms, checks > 99%, no dropped iterations.
+All raw files are in docs/proofs/phase-5a/ (k6 summary JSON, 2-second samples CSV, CPU CSV).
+Every run started from npm run dev:reset. Default settings unless stated (API pool 10, commit flush on).
+
+
+1. RESULTS
+----------
+
+Run 1, accept-only (API only; outbox relay and delivery workers stopped)
+  k6: 47,797 requests in 201 s (238/s average); 335,837 could not be sent on time (dropped)
+  errors 60.71% (all were k6's 10 s request timeout), checks 39.29%
+  latency p50 4,011 ms, p95 13,043 ms, p99 28,772 ms
+  by load band (target rate when sent):  warm-up 50/s     p50 12 ms   p95 24 ms   p99 58 ms
+                                         up to 500/s      p50 69 ms   p95 873 ms  p99 970 ms
+                                         500-1,000/s      p50 4.2 s   p95 7.8 s
+                                         1,000-2,000/s    p50 9.3 s   p95 9.8 s   (at the timeout)
+  database: 27,585 notifications saved; the accepted rate plateaued at about 220-360/s from t=30 s
+  (best 2 s sample: 418/s), whatever k6 sent. One outbox row per notification.
+  thresholds: all 4 FAIL.
+
+Run 2, full pipeline (API + outbox relay + 2 delivery workers, 20 jobs each, FAKE_FAIL_RATE=0.3)
+  k6: 78,687 requests in 200 s (393/s average); 505,812 dropped
+  errors 94.53% (request timeouts), warm-up p95 160 ms, "up to 500/s" band p50 2.8 s
+  database: 8,464 notifications saved (accepting slowed ~70% versus run 1)
+  outbox pending: peak 1,416, drained to 0 within ~10 s each time
+  queue (Redis) waiting jobs: peak 2,463 (40 jobs running at once)
+  API pool waiting requests: peak 3,436
+  deliveries: 14,897 rows; 14,810 sent, 87 dead, 0 pending; 22,869 provider calls
+  delivery completion: last new notification at t=211 s, everything finished at t=303 s
+                       (92 s after the load stopped; the tail is retry backoff)
+  thresholds: all 4 FAIL.
+
+What this machine can really do (steady rate, default settings, 30 s each)
+  150/s: p50 9 ms,     p95 25 ms,    0 dropped   -> p95 < 200 ms PASS
+  250/s: p50 26 ms,    p95 475 ms,   0 dropped   -> FAIL
+  350/s: only 201/s got through, p50 1.9 s, p95 7.1 s -> FAIL
+  => about 150-200 requests/s within the design target; the design peak (5,800/s) is ~30x more.
+
+No-duplicates checks on run 2's data (scripts/proof-delivery.ts check, phase-5a/with-workers-no-duplicates-check.txt)
+  8,464 notifications for 8,464 distinct Idempotency-Keys; 14,897 delivery rows = 14,897 distinct
+  (notification, channel); 0 pending; max successful provider sends per delivery 1. RESULT: PASS.
+  (Run 1's data was wiped by dev:reset before the diagnostics; its notifications and outbox rows were
+  1:1, but the full checks were run on run 2.)
+
+
+2. WHERE IT BROKE FIRST, AND WHY (checked in the order asked)
+--------------------------------------------------------------
+
+a) Rate limiting or auth cost: NOT the cause.
+   There is no rate limiter in Relay. Measured with no load (phase-5a/accept-cost-benchmark.txt):
+   hashing the API key 0.004 ms, the key lookup 1.1 ms.
+
+b) Database pool size: the FIRST queue to form, but not the root cause.
+   One request holds a pooled connection ~8.3 ms (benchmark), so 10 connections could serve ~1,200/s
+   on paper. Under load they could not: at a steady 400/s with pool 10, on average 127 requests were
+   waiting for a connection (p50 666 ms). With workers running (run 2) up to 3,436 were waiting.
+   Raising the pool to 40 removed the wait (about 1 waiting) and cut p50 to 52 ms, but throughput did
+   not rise (~300-390/s) and p95 stayed ~1.2 s. So the pool is where requests queue; something behind it
+   is slower.
+
+c) Query count per request: 5 round trips and 2 commits per request (measured: 2.12 commits and 2.00
+   inserted rows per accepted request in run 1). Each commit must be flushed to disk (WAL).
+   Postgres wait events under load were mostly WALWrite / WalSync (flushing commits) and ClientRead
+   (waiting for the next statement from the app). Experiment: synchronous_commit turned OFF for one run,
+   then turned back ON: the WAL waits disappeared, Docker VM CPU fell from 122% to 52%, and p50 fell from
+   52 ms to 9.6 ms. So flushing each commit to disk inside Docker Desktop's virtual disk is the main
+   database cost. (Turning it off would break "202 means saved", so it is NOT a fix, only evidence.)
+   The workers add their own commits (claims, status updates, provider_calls rows) to the same database,
+   which is why accepting slowed ~70% in run 2.
+
+d) Outbox relay speed: NOT the cause. Outbox pending peaked at 1,416 and emptied within ~10 s.
+
+e) Redis: NOT the cause. Up to 2,463 jobs waited in Redis because the delivery workers (40 jobs at a time,
+   ~50 deliveries/s average, ~120/s at best) are slower than accepting; Redis held them without errors.
+
+f) The single machine: a real limit too. In run 1 the whole laptop reached 100% CPU from t~100 s; k6
+   itself used up to 520% (5 of 8 threads) and the Docker VM (Postgres + Redis + its network) up to 263%.
+   In run 2: machine 72% average, k6 147%, Docker VM 151%, all node processes 41% of one core. The
+   sampler itself froze for ~50 s twice. With the pool at 40 and commit flushing off, p95 was still
+   ~0.8 s at only 24% machine CPU: the remaining delay is the Docker Desktop VM hop shared by everything
+   on one laptop, which cannot be separated further on this hardware.
+
+In one line: requests queue first at the API's 10-connection pool, because each request needs 2 database
+commits that are slow to flush to disk inside Docker Desktop, and on this laptop the load generator and
+the workers compete for the same CPU and database.
+
+
+3. FINDINGS FIXED DURING THIS PHASE
+-----------------------------------
+- Logging gap (rule 11): the API logged on "finish", which never fires when a client hangs up first.
+  Run 1 saved 27,585 notifications but logged 18,804 requests. Now logged on "close" with
+  result "completed" or "client_closed" (unit test added). Re-check at 600/s: 7,606 sent, 7,606 logged,
+  7,606 saved (no client hung up in that run; the client_closed path is covered by the unit test).
+- Timeouts are safe: requests whose client gave up were usually still saved. A client retry with the
+  same Idempotency-Key gets the original back (Phase 2), so nothing is lost or doubled.
+
+
+4. MEASUREMENT PROBLEMS I HIT (and what I did)
+----------------------------------------------
+- Run 1's CPU file shows node = 0: the sampler only counted the first "node" process. Fixed (node*) for
+  every later run. Run 1's other CPU columns are valid.
+- My first pool 10 vs 40 diagnostic was INVALID: the run 1 API was still running on port 3200, so all
+  traffic went to it. Those files were deleted and the diagnostics re-run with a port check and with
+  each API's own log matching k6's request count.
+- /health could not be read under load because it waits for a pooled connection; added GET /health/pool
+  (pool numbers only, no database call) for the sampler.
+
+
+5. HOW TO RUN: load-tests/README.md
