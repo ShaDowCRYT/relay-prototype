@@ -212,6 +212,71 @@ describe("processNotification: circuit breaker (PATTERN: Circuit breaker)", () =
   });
 });
 
+describe("processNotification: growing breaker wait", () => {
+  it("each refusal in a row doubles the wait (5 s, 10 s, 20 s, 40 s cap); a real send resets the count", async () => {
+    const { store, deps, push, email, breakerStore } = setup({ email: ["ok"], preferences: { ...DEFAULT_PREFERENCES, push: false } });
+    deps.maxBreakerDeferralMs = 40_000;
+    const realGet = breakerStore.get.bind(breakerStore);
+    breakerStore.get = async () => {
+      throw new Error("Redis down");
+    };
+    const waits: number[] = [];
+    for (let i = 0; i < 5; i++) {
+      const before = store.clock;
+      const result = await processNotification(deps, "n1");
+      expect(result).toMatchObject({ channels: { email: "breaker_unavailable" } });
+      if (result.kind !== "processed" || result.resumeAt === null) throw new Error("expected a resume time");
+      waits.push(result.resumeAt.getTime() - before);
+      store.clock = result.resumeAt.getTime();
+    }
+    expect(waits).toEqual([5000, 10_000, 20_000, 40_000, 40_000]);
+    expect(store.deliveries[0]).toMatchObject({ status: "pending", attempts: 0, breakerDeferrals: 5 });
+
+    breakerStore.get = realGet; // Redis is back
+    expect(await processNotification(deps, "n1")).toMatchObject({ channels: { email: "sent" }, status: "delivered" });
+    expect(store.deliveries[0]).toMatchObject({ status: "sent", attempts: 1, breakerDeferrals: 0 });
+    expect(email.keys).toHaveLength(1);
+    expect(push.keys).toHaveLength(0);
+  });
+
+  it("a failed provider call also resets the count, so the next refusal starts from the breaker's own wait", async () => {
+    const { store, deps, breakerStore } = setup({ email: ["fail", "ok"], preferences: { ...DEFAULT_PREFERENCES, push: false } });
+    deps.maxBreakerDeferralMs = 40_000;
+    const realGet = breakerStore.get.bind(breakerStore);
+    breakerStore.get = async () => {
+      throw new Error("Redis down");
+    };
+    await processNotification(deps, "n1");
+    store.clock += 5000;
+    await processNotification(deps, "n1");
+    expect(store.deliveries[0]?.breakerDeferrals).toBe(2);
+
+    breakerStore.get = realGet;
+    store.clock += 10_000;
+    expect(await processNotification(deps, "n1")).toMatchObject({ channels: { email: "retry_scheduled" } });
+    expect(store.deliveries[0]).toMatchObject({ attempts: 1, breakerDeferrals: 0 });
+
+    breakerStore.get = async () => {
+      throw new Error("Redis down");
+    };
+    store.clock += 1000;
+    const result = await processNotification(deps, "n1");
+    expect(result.kind === "processed" && result.resumeAt ? result.resumeAt.getTime() - store.clock : 0).toBe(5000);
+  });
+
+  it("without maxBreakerDeferralMs the wait stays the breaker's own (the old behaviour)", async () => {
+    const { store, deps, breakerStore } = setup({ preferences: { ...DEFAULT_PREFERENCES, push: false } });
+    breakerStore.get = async () => {
+      throw new Error("Redis down");
+    };
+    for (let i = 0; i < 3; i++) {
+      const result = await processNotification(deps, "n1");
+      expect(result.kind === "processed" && result.resumeAt ? result.resumeAt.getTime() - store.clock : 0).toBe(5000);
+      store.clock += 5000;
+    }
+  });
+});
+
 describe("processNotification: no second real send", () => {
   it("two workers racing on the same notification: one sends, the other is refused by the claim", async () => {
     const { store, deps, push } = setup();

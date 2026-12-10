@@ -43,6 +43,7 @@ type Delivery = {
   claimedUntil: number | null;
   nextAttemptAt: number;
   attempts: number;
+  breakerDeferrals: number;
   providerMessageId: string | null;
   lastError: string | null;
 };
@@ -77,12 +78,13 @@ export class MemoryDeliveryStore implements DeliveryStore {
         claimedUntil: null,
         nextAttemptAt: this.clock,
         attempts: 0,
+        breakerDeferrals: 0,
         providerMessageId: null,
         lastError: null,
       };
       this.deliveries.push(row);
     }
-    return { id: row.id, status: row.status, attempts: row.attempts };
+    return { id: row.id, status: row.status, attempts: row.attempts, breakerDeferrals: row.breakerDeferrals };
   }
 
   async claim(id: string, leaseMs: number): Promise<ClaimResult> {
@@ -95,26 +97,26 @@ export class MemoryDeliveryStore implements DeliveryStore {
 
   async markSent(id: string, providerMessageId: string) {
     const row = this.row(id);
-    if (row.status === "pending") Object.assign(row, { status: "sent", providerMessageId, claimedUntil: null, attempts: row.attempts + 1 });
+    if (row.status === "pending") Object.assign(row, { status: "sent", providerMessageId, claimedUntil: null, attempts: row.attempts + 1, breakerDeferrals: 0 });
   }
 
   async scheduleRetry(id: string, reason: string, delayMs: number) {
     const row = this.row(id);
     if (row.status === "pending") {
-      Object.assign(row, { attempts: row.attempts + 1, lastError: reason, claimedUntil: null, nextAttemptAt: this.clock + delayMs });
+      Object.assign(row, { attempts: row.attempts + 1, lastError: reason, claimedUntil: null, nextAttemptAt: this.clock + delayMs, breakerDeferrals: 0 });
     }
   }
 
   async markDead(id: string, reason: string) {
     const row = this.row(id);
     if (row.status !== "pending") return;
-    Object.assign(row, { status: "dead", attempts: row.attempts + 1, lastError: reason, claimedUntil: null });
+    Object.assign(row, { status: "dead", attempts: row.attempts + 1, lastError: reason, claimedUntil: null, breakerDeferrals: 0 });
     this.deadLetters.push({ deliveryId: id, reason });
   }
 
   async deferForBreaker(id: string, retryAt: Date) {
     const row = this.row(id);
-    if (row.status === "pending") Object.assign(row, { nextAttemptAt: retryAt.getTime(), claimedUntil: null });
+    if (row.status === "pending") Object.assign(row, { nextAttemptAt: retryAt.getTime(), claimedUntil: null, breakerDeferrals: row.breakerDeferrals + 1 });
   }
 
   async nextDueAt(notificationId: string) {
