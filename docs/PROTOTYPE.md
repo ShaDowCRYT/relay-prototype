@@ -72,13 +72,13 @@ Checks and proofs:
 | **Strategy** | Chooses the channels for one user at one moment: preferences, quiet hours in the user's own time zone (push waits, email still goes) | `src/domain/channel-strategy.ts` |
 | **Adapter** | One `send(message, idempotencyKey)` interface over every provider; FakePush and FakeEmail sit behind it and fail, hang, or go fully down on purpose | `src/adapters/channel-adapter.ts`, `src/adapters/fake-provider.ts` |
 | **Retry with exponential backoff and jitter** | A failed send waits about 1 s, 2 s, 4 s, 8 s (±20%) and tries again; after 5 attempts it is dead and saved as a dead letter | `src/domain/retry-policy.ts`, `src/workers/delivery-processor.ts` |
-| **Circuit breaker** | One per provider, shared through Redis: opens after 5 failures in a row, waits 10 s, allows one test call. While open (or while its state cannot be read), the provider is not called and no attempt is used up | `src/domain/circuit-breaker.ts`, `src/lib/redis-breaker-store.ts` |
+| **Circuit breaker** | One per provider, shared through Redis: opens after 5 failures in a row, waits 10 s, allows one test call. While open (or while its state cannot be read), the provider is not called and no attempt is used up; refused callers come back after the wait plus a random extra of up to 50%, and a delivery refused again and again waits twice as long each time (capped at 60 s) | `src/domain/circuit-breaker.ts`, `src/lib/redis-breaker-store.ts`, `src/workers/delivery-processor.ts` |
 | **Repository** | All SQL for one kind of data lives in one module | `src/db/*-repository.ts` |
 
 How a second send is prevented (layers): the unique `(client_id, idempotency_key)` on notifications; job
 id = notification id in BullMQ; unique `(notification_id, channel)` on deliveries; a short claim (lease)
 on each delivery; and the delivery id passed to the provider as its idempotency key. Decision records:
-`docs/decisions/0001` to `0004`.
+`docs/decisions/0001` to `0006`.
 
 ## 3. Results of every proof and drill
 
@@ -100,6 +100,8 @@ on each delivery; and the delivery id passed to the provider as its idempotency 
 | Drill (c) Redis down 60 s | 11,999 of 11,999 accepted (202 throughout); outbox grew to 6,113; 0 provider calls while down (fail closed); caught up 221 s after Redis returned; 0 double sends | `phase-5b-failure-drills.txt` |
 | Drill (d) providers down 5 minutes | Provider calls 1,718 → 1,785 in 5 minutes (one test call per provider every ~8 s); 0 died during the outage; 10,351 sent, 48 dead (all after recovery, from the normal 30% random failures); done 198 s after the providers came back; 0 double sends | `phase-5b-failure-drills.txt` |
 | Drill (e) Postgres down 30 s | 3,200 clean 503s, `/health` 503, API never crashed; client retried all 3,200 with the same key → 202, 9,000 notifications for 9,000 keys; 6,090 job errors retried by BullMQ; 0 double sends | `phase-5b-failure-drills.txt` |
+| Drill (d) re-run with breaker wait jitter | 176,477 "breaker open" re-runs (before: 165,689; not reduced); steadier queue; finished 101 s after recovery (before: 198 s); checks PASS, 0 double sends | `phase-5b-failure-drills.txt` |
+| Drill (d) re-run with jitter + growing breaker wait | 75,124 "breaker open" re-runs (-55% vs 165,689); finished 193 s after recovery (slower than jitter alone, 101 s); 0 died during the outage; checks PASS, 0 double sends | `phase-5b-failure-drills.txt` |
 | Before drill (e): Postgres stop on the old code | The API process crashed (unhandled pool "error" event). Fixed: pool error listener, 3 s connect timeout, 503 for connection errors, BullMQ job retries | `phase-5b-failure-drills.txt` |
 
 ## 4. Honest limits
@@ -114,9 +116,13 @@ on each delivery; and the delivery id passed to the provider as its idempotency 
   Docker Desktop share the same CPU. Fewer commits per request is the first optimisation.
 - **One database, one Redis, one API.** No standby, no replicas, no load balancer: an API crash or a
   Postgres outage is a full outage for its duration (drill (e) shows clean 503s, not failover).
-- **The circuit breaker can stampede.** Deliveries waiting on an open breaker all wake at the same moment
-  (no jitter on breaker waits), so an outage makes many short job re-runs (drill (b): 33,065; drill (d),
-  5 minutes: 165,689).
+- **Waiting on an open breaker costs many short job re-runs.** Drill (b): 33,065; drill (d), 5 minutes:
+  165,689. Jitter (`BREAKER_WAIT_JITTER_RATIO=0.5`) stopped jobs waking together but did not cut the count
+  (176,477). A growing wait (each refusal in a row doubles that delivery's wait, up to
+  `BREAKER_MAX_DEFERRAL_MS=60000`) cut it to 75,124, but the price is a slower recovery: jobs in the middle
+  of a 60 s wait notice late, so the backlog cleared 193 s after the providers came back (jitter alone: 101 s).
+  The cap trades re-runs against recovery time. Waking jobs only when the breaker closes would avoid both
+  costs; not built.
 - **A database outage can open the circuit breakers.** The fake provider writes its call log to the
   database, so a database error inside a send counts as a provider failure (drill (e)). Nothing is lost or
   doubled, but the breakers report a provider problem that is really a database problem.
