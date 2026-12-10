@@ -54,6 +54,7 @@ async function main(): Promise<void> {
     openMs: config.BREAKER_OPEN_MS,
     probeTtlMs: config.DELIVERY_SEND_TIMEOUT_MS * 2,
     storeTimeoutMs: config.BREAKER_REDIS_TIMEOUT_MS,
+    waitJitterRatio: config.BREAKER_WAIT_JITTER_RATIO,
     unavailableRetryMs: config.BREAKER_UNAVAILABLE_RETRY_MS,
   };
   const breakers = new Map(PROVIDERS.map((p) => [p, new CircuitBreaker(p, breakerStore, breakerOptions)] as const));
@@ -70,6 +71,7 @@ async function main(): Promise<void> {
     },
     sendTimeoutMs: config.DELIVERY_SEND_TIMEOUT_MS,
     leaseMs: config.DELIVERY_LEASE_MS,
+    maxBreakerDeferralMs: config.BREAKER_MAX_DEFERRAL_MS,
     unsafeSkipClaim: config.UNSAFE_NO_DEDUPE,
   };
 
@@ -110,6 +112,7 @@ async function main(): Promise<void> {
       retryMaxAttempts: config.RETRY_MAX_ATTEMPTS,
       breakerThreshold: config.BREAKER_FAILURE_THRESHOLD,
       breakerOpenMs: config.BREAKER_OPEN_MS,
+      breakerMaxDeferralMs: config.BREAKER_MAX_DEFERRAL_MS,
       nodeEnv: config.NODE_ENV,
       fakeProviderSwitch: switchOn ? "enabled" : "disabled",
       unsafeNoDedupe: config.UNSAFE_NO_DEDUPE,

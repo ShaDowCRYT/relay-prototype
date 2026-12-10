@@ -18,7 +18,7 @@ import {
   type Channel,
   type UserPreferences,
 } from "../domain/channel-strategy.js";
-import type { CircuitBreaker } from "../domain/circuit-breaker.js";
+import { breakerDeferralMs, type CircuitBreaker } from "../domain/circuit-breaker.js";
 import type { NotificationPayload, NotificationStatus } from "../domain/notifications.js";
 import { isFinalAttempt, retryDelayMs, type RetryPolicy } from "../domain/retry-policy.js";
 import { describeError } from "../lib/errors.js";
@@ -38,6 +38,8 @@ export type DeliveryRow = {
   status: "pending" | "sent" | "failed" | "dead";
   /** Attempts already finished (sent, failed and retried, or dead). */
   attempts: number;
+  /** Breaker refusals in a row since the provider was last called (drives the growing wait). */
+  breakerDeferrals: number;
 };
 
 /**
@@ -60,7 +62,7 @@ export interface DeliveryStore {
   scheduleRetry(deliveryId: string, reason: string, delayMs: number): Promise<void>;
   /** Counts the final failed attempt, marks the row dead, and writes a dead letter (one transaction). */
   markDead(deliveryId: string, reason: string): Promise<void>;
-  /** Breaker open: no attempt was made. Frees the claim and sets the next try. */
+  /** Breaker open: no attempt was made. Frees the claim, sets the next try, counts the refusal. */
   deferForBreaker(deliveryId: string, retryAt: Date): Promise<void>;
   /** Earliest next try among this notification's pending rows that nobody holds; null if none. */
   nextDueAt(notificationId: string): Promise<Date | null>;
@@ -77,6 +79,8 @@ export type DeliveryDeps = {
   retry: RetryPolicy;
   sendTimeoutMs: number;
   leaseMs: number;
+  /** Longest growing wait after repeated breaker refusals. Missing = no growth (the breaker's own wait). */
+  maxBreakerDeferralMs?: number;
   /** NEGATIVE CONTROL ONLY (UNSAFE_NO_DEDUPE): send without taking the claim. */
   unsafeSkipClaim?: boolean;
   now?: () => Date;
@@ -135,7 +139,15 @@ async function deliverChannel(
   const breaker = deps.breakers.get(adapter.provider);
   const gate = breaker ? await breaker.acquire() : ({ allowed: true, probe: false } as const);
   if (!gate.allowed) {
-    await store.deferForBreaker(row.id, gate.retryAt);
+    // Refused again and again: wait longer each time (doubling, capped), so a long
+    // outage costs each job a few wake-ups instead of one per breaker wait.
+    let retryAt = gate.retryAt;
+    if (deps.maxBreakerDeferralMs !== undefined) {
+      const nowMs = (deps.now?.() ?? new Date()).getTime();
+      const delayMs = breakerDeferralMs(retryAt.getTime() - nowMs, row.breakerDeferrals, deps.maxBreakerDeferralMs);
+      retryAt = new Date(nowMs + delayMs);
+    }
+    await store.deferForBreaker(row.id, retryAt);
     return gate.state === "unavailable" ? "breaker_unavailable" : "breaker_open";
   }
 

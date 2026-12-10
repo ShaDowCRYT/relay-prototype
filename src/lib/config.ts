@@ -71,6 +71,13 @@ const deliveryWorkerSchema = databaseSchema
     // Circuit breaker: failures in a row that open it, and how long it stays open.
     BREAKER_FAILURE_THRESHOLD: z.coerce.number().int().min(1).max(1000).default(5),
     BREAKER_OPEN_MS: z.coerce.number().int().min(500).max(600_000).default(10_000),
+    // Callers refused by a breaker come back after its wait PLUS a random extra of up to
+    // this fraction of the wait, so they do not all wake together (the breaker stampede).
+    BREAKER_WAIT_JITTER_RATIO: rate.default(0.5),
+    // A delivery refused by a breaker again and again waits twice as long each time, up
+    // to this. Cuts the short re-runs during a long outage; the price is that after the
+    // provider recovers, a delivery may notice up to this much later.
+    BREAKER_MAX_DEFERRAL_MS: z.coerce.number().int().min(1000).max(600_000).default(60_000),
     // If the breaker's state cannot be read from Redis within this time, the breaker
     // fails CLOSED (no provider call) and the delivery waits BREAKER_UNAVAILABLE_RETRY_MS.
     BREAKER_REDIS_TIMEOUT_MS: z.coerce.number().int().min(50).max(10_000).default(500),

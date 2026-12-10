@@ -59,7 +59,8 @@ export class PgDeliveryStore implements DeliveryStore, StuckDeliveryFinder {
       [notificationId, channel],
     );
     const { rows } = await this.pool.query<DeliveryRow>(
-      "SELECT id, status, attempts FROM deliveries WHERE notification_id = $1 AND channel = $2",
+      `SELECT id, status, attempts, breaker_deferrals AS "breakerDeferrals"
+       FROM deliveries WHERE notification_id = $1 AND channel = $2`,
       [notificationId, channel],
     );
     const row = rows[0];
@@ -88,10 +89,12 @@ export class PgDeliveryStore implements DeliveryStore, StuckDeliveryFinder {
     return rows[0]?.waiting ? "not_due" : "held";
   }
 
+  // markSent, scheduleRetry and markDead mean the provider was really called, so the
+  // run of breaker refusals is over: breaker_deferrals goes back to 0 (no growing wait).
   async markSent(deliveryId: string, providerMessageId: string): Promise<void> {
     await this.pool.query(
       `UPDATE deliveries SET status = 'sent', provider_message_id = $2, last_error = NULL,
-              attempts = attempts + 1, claimed_until = NULL, updated_at = now()
+              attempts = attempts + 1, claimed_until = NULL, breaker_deferrals = 0, updated_at = now()
        WHERE id = $1 AND status = 'pending'`,
       [deliveryId, providerMessageId],
     );
@@ -100,7 +103,7 @@ export class PgDeliveryStore implements DeliveryStore, StuckDeliveryFinder {
   async scheduleRetry(deliveryId: string, reason: string, delayMs: number): Promise<void> {
     await this.pool.query(
       `UPDATE deliveries
-       SET attempts = attempts + 1, last_error = $2, claimed_until = NULL, updated_at = now(),
+       SET attempts = attempts + 1, last_error = $2, claimed_until = NULL, breaker_deferrals = 0, updated_at = now(),
            next_attempt_at = now() + make_interval(secs => $3::double precision / 1000)
        WHERE id = $1 AND status = 'pending'`,
       [deliveryId, reason, delayMs],
@@ -112,7 +115,7 @@ export class PgDeliveryStore implements DeliveryStore, StuckDeliveryFinder {
     await withTransaction(this.pool, async (tx) => {
       const { rowCount } = await tx.query(
         `UPDATE deliveries SET status = 'dead', attempts = attempts + 1, last_error = $2,
-                claimed_until = NULL, updated_at = now()
+                claimed_until = NULL, breaker_deferrals = 0, updated_at = now()
          WHERE id = $1 AND status = 'pending'`,
         [deliveryId, reason],
       );
@@ -124,7 +127,8 @@ export class PgDeliveryStore implements DeliveryStore, StuckDeliveryFinder {
 
   async deferForBreaker(deliveryId: string, retryAt: Date): Promise<void> {
     await this.pool.query(
-      `UPDATE deliveries SET next_attempt_at = $2, claimed_until = NULL, updated_at = now()
+      `UPDATE deliveries SET next_attempt_at = $2, claimed_until = NULL,
+              breaker_deferrals = breaker_deferrals + 1, updated_at = now()
        WHERE id = $1 AND status = 'pending'`,
       [deliveryId, retryAt],
     );
