@@ -1,0 +1,58 @@
+=== Phase 4 NEGATIVE CONTROL, run 213319 (started 21:33:19 UTC) ===
+Real API, outbox relay and 2 delivery workers; FAKE_FAIL_RATE=0.3, FAKE_TIMEOUT_RATE=0.05; retries 5; breaker 5/10 s.
+NEGATIVE CONTROL: workers run with UNSAFE_NO_DEDUPE=true -> the fake providers IGNORE the idempotency key and the
+worker SKIPS its claim. Same script, same checks, nothing weakened. Expected: RESULT FAIL on the duplicate checks.
+A PASS here would mean the checks cannot see duplicates at all.
+Users: 900 seeded users without quiet hours.
+21:33:28  both workers logged "UNSAFE_NO_DEDUPE is ON"
+21:33:28  started API, outbox relay, worker A, worker B
+21:33:32  FORCE-KILLED the outbox relay after 600 notifications sent
+21:33:38  restarted the outbox relay (after 1200 sent)
+21:33:45  sent 2000 notifications, then 500 of them again with the same Idempotency-Key
+API answers (info only, not a check): first-time 202 2000/2000; repeats answered 202 with the original id and Idempotent-Replayed 500/500
+21:33:46  FORCE-KILLED worker A mid-run (deliveries sent so far: 946)
+deliveries the provider had SENT but no worker had saved yet (the crash window, includes worker B's sends in flight): 13 (just before the kill: 16)
+21:33:52  restarted worker A
+21:35:07  everything finished 75 s after the restart
+--- checks (database only) ---
+notifications 2000, distinct idempotency keys 2000, keys with more than one notification 0
+PASS  exactly one notification per idempotency key (2,000 keys, 2,500 requests)
+delivery rows 3466, distinct (notification, channel) 3466, pairs with more than one row 0
+PASS  exactly one deliveries row per (notification, channel)
+PASS  delivery rows match the channels the users' preferences allow  (expected 3466)
+deliveries: sent 3446, dead 20, pending 0, other 0
+PASS  every delivery ended sent or dead (none pending)
+notification statuses: delivered 1936, failed 4, no_channels 44, partially_delivered 16
+PASS  every notification has a final status  (unfinished 0)
+FAIL  provider success rows per delivery <= 1 (no message really sent twice)  (max 2)
+FAIL  successful provider sends equal sent deliveries  (success rows 3452, sent 3446)
+info: deliveries really sent more than once: 6; extra real sends: 6
+provider calls 5336 vs deliveries 3466 (1.54 calls per delivery)
+provider calls by outcome: failure 1616, success 3452, timeout 268
+dead letters: 20; outbox rows still pending: 0
+RESULT: FAIL (2)
+(process logs for this run: relay-proof-213319-UOWzd7 in the system temp folder)
+
+Secret scan of all 6 process logs from this run (API key, DATABASE_URL): none found
+
+### Reading the negative control
+- Only the two "really sent twice" checks failed (6 deliveries sent twice, max 2 sends for one delivery).
+  The other five still passed: they rest on Relay's OWN database rules, which the switch does not touch.
+- Same script, same checks, same counts as the normal run. Run again with the switch OFF (see
+  phase-4-no-duplicates.txt, run 213538): RESULT PASS, max 1 send per delivery, 0 deliveries sent twice.
+
+### Which checks are independent of the fake provider's own unique index?
+The fake provider keeps its memory in provider_calls, with a rule "one success per (provider, idempotency key)".
+
+Independent of it (Relay's own rules; they held even in the negative control):
+- one notification per idempotency key    -> notifications UNIQUE (client_id, idempotency_key)
+- one deliveries row per (notification, channel) -> deliveries UNIQUE (notification_id, channel)
+- delivery rows match preferences, every delivery sent or dead, every notification final
+  -> Relay's strategy, retry and status logic
+
+Depend on it in the normal run:
+- "provider success rows per delivery <= 1" and "successful sends equal sent deliveries".
+  Relay's claim stops two workers sending at the same time, but a crash AFTER the provider sent and BEFORE
+  Relay saved "sent" can only be caught by the provider's idempotency memory (that rule). With both turned
+  off, these two checks failed, so they do detect real double sends. They count by delivery id, not by key,
+  so a provider with no memory at all cannot hide a double send from them.

@@ -25,9 +25,17 @@ describe("schema rules", () => {
     expect(sql).toContain("ADD CONSTRAINT outbox_status_check CHECK (status IN ('pending', 'published', 'failed'))");
   });
 
-  it("has a partial index on deliveries for pending rows by updated_at (stuck scan)", () => {
+  it("has a partial index on deliveries for pending rows by next_attempt_at (stuck scan, migration 0010)", () => {
     expect(sql).toContain(
-      "CREATE INDEX deliveries_pending_updated_at_idx ON deliveries (updated_at) WHERE status = 'pending'",
+      "CREATE INDEX deliveries_pending_next_attempt_idx ON deliveries (next_attempt_at) WHERE status = 'pending'",
+    );
+    // The original updated_at index was replaced, not left behind as dead weight.
+    expect(sql).toContain("DROP INDEX deliveries_pending_updated_at_idx");
+  });
+
+  it("lets the provider record at most one success per idempotency key (migration 0009)", () => {
+    expect(sql).toContain(
+      "CREATE UNIQUE INDEX provider_calls_one_success_per_key ON provider_calls (provider, idempotency_key) WHERE outcome = 'success'",
     );
   });
 

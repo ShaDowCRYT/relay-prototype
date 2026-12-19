@@ -3,6 +3,7 @@ import type { ErrorRequestHandler, NextFunction, Request, RequestHandler, Respon
 import { z } from "zod";
 import type { Client, ClientStore } from "../domain/notifications.js";
 import { hashApiKey } from "../lib/api-key.js";
+import { isDatabaseUnavailable } from "../lib/db-errors.js";
 import { describeError } from "../lib/errors.js";
 import { logger } from "../lib/logger.js";
 import { HttpError } from "./http-error.js";
@@ -36,18 +37,25 @@ export function requestLogger(): RequestHandler {
     res.setHeader("X-Request-Id", requestId);
 
     const started = process.hrtime.bigint();
-    res.on("finish", () => {
+    // "close" fires for EVERY request: after a normal finish, and also when the client
+    // hangs up first ("finish" never fires then). Logging on "finish" missed those: the
+    // Phase 5a load test found thousands of saved notifications with no log line.
+    res.on("close", () => {
       const durationMs = Number(process.hrtime.bigint() - started) / 1e6;
       // Route pattern (e.g. /v1/notifications/:id), never the raw URL, so IDs and
       // query strings stay out of the logs.
       const mountPath = locals(res).mountPath ?? req.baseUrl;
       const routePath = req.route ? String(req.route.path) : "";
       const route = req.route ? (routePath === "/" && mountPath ? mountPath : `${mountPath}${routePath}`) : "unmatched";
+      const completed = res.writableFinished;
       logger.info("request", {
         requestId,
         method: req.method,
         route,
-        status: res.statusCode,
+        // A client that hung up never received a status; its work may still finish later
+        // (a notification can still be saved; a retry with the same key gets it back).
+        status: completed ? res.statusCode : null,
+        result: completed ? "completed" : "client_closed",
         durationMs: Math.round(durationMs * 10) / 10,
         clientId: locals(res).client?.id,
       });
@@ -109,6 +117,17 @@ export function errorHandler(): ErrorRequestHandler {
       const status = typeof bodyError.status === "number" ? bodyError.status : 400;
       res.status(status).json({
         error: { code: "invalid_body", message: "Request body is not valid JSON or is too large", requestId },
+      });
+      return;
+    }
+
+    // The database is down or unreachable: a clean "try again later", not a crash or a 500.
+    // Safe for clients to retry with the same Idempotency-Key.
+    if (isDatabaseUnavailable(error)) {
+      logger.warn("Database unavailable", { requestId, ...describeError(error) });
+      res.setHeader("Retry-After", "5");
+      res.status(503).json({
+        error: { code: "database_unavailable", message: "Temporarily unavailable, please retry", requestId },
       });
       return;
     }

@@ -1,0 +1,4 @@
+requests 7396 (200.6/s average), dropped (not sent on time) 3106
+errors 0.00%, checks passed 100.00%
+latency p50 1878.5 ms p95 7122.1 ms p99 7397.3 ms max 7563.6 ms
+  FAIL  http_req_duration p(95)<200

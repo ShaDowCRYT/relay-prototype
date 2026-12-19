@@ -1,0 +1,8 @@
+hash the API key (SHA-256)                           0.004 ms each (10000 runs)
+one database round trip (SELECT 1)                   1.404 ms each (500 runs)
+API key lookup (1 SELECT by unique index)            1.138 ms each (500 runs)
+accept transaction (BEGIN, 2 INSERTs, COMMIT)        6.854 ms each (300 runs)
+=> one request holds a pool connection for about 8.3 ms (lookup + transaction)
+=> upper limit with a pool of 10: about 1211 requests/s (if nothing else is slower)
+=> upper limit with a pool of 20: about 2422 requests/s (if nothing else is slower)
+=> upper limit with a pool of 40: about 4844 requests/s (if nothing else is slower)

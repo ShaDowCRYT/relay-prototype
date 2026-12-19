@@ -86,3 +86,38 @@ describe("quiet hours maths", () => {
     expect(minuteOfDay(new Date("2026-12-08T10:30:00Z"), "Mars/Olympus_Mons")).toBe(10 * 60 + 30);
   });
 });
+
+describe("chooseChannels: quiet hours edge cases (added in Phase 4)", () => {
+  const now = new Date("2026-12-08T23:30:00Z"); // 00:30 in Lagos: inside 22:00-06:00
+
+  it("a push-only user in quiet hours gets nothing now, push deferred to 06:00 Lagos", () => {
+    expect(chooseChannels({ ...lagosQuiet, email: false }, now, SUPPORTED)).toEqual({
+      sendNow: [],
+      deferred: ["push"],
+      resumeAt: new Date("2026-12-09T05:00:00Z"),
+      unsupported: [],
+    });
+  });
+
+  it("an email-only user in quiet hours gets email now and nothing waits (no resume time)", () => {
+    expect(chooseChannels({ ...lagosQuiet, push: false }, now, SUPPORTED)).toEqual({
+      sendNow: ["email"],
+      deferred: [],
+      resumeAt: null,
+      unsupported: [],
+    });
+  });
+
+  it("an unsupported channel stays 'unsupported' in quiet hours; it is never deferred", () => {
+    const plan = chooseChannels({ ...lagosQuiet, sms: true }, now, SUPPORTED);
+    expect(plan.unsupported).toEqual(["sms"]);
+    expect(plan.deferred).toEqual(["push"]);
+  });
+
+  it("SMS and WhatsApp, when supported, wait during quiet hours like push (they buzz the phone)", () => {
+    const all = new Set<Channel>(["push", "email", "sms", "whatsapp"]);
+    const plan = chooseChannels({ ...lagosQuiet, sms: true, whatsapp: true }, now, all);
+    expect(plan.sendNow).toEqual(["email"]);
+    expect(plan.deferred).toEqual(["push", "sms", "whatsapp"]);
+  });
+});

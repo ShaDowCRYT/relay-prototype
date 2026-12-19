@@ -1,9 +1,12 @@
 // CLI: npm run dev:reset
-// LOCAL DEVELOPMENT ONLY. Empties every notification-related table and the BullMQ
-// delivery queue, so proof and load-test numbers start from zero.
+// LOCAL DEVELOPMENT ONLY. Empties every notification-related table, the BullMQ
+// delivery queue, the circuit breakers and the fake-provider switches, so proof and
+// load-test numbers start from zero.
 // Keeps clients and user_preferences (the seed), and the schema itself.
 import { Queue } from "bullmq";
 import { Redis } from "ioredis";
+import { PROVIDERS } from "../adapters/fake-provider.js";
+import { setProviderDown } from "../adapters/fake-provider-switch.js";
 import { loadOutboxRelayConfig } from "../lib/config.js";
 import { assertLocalDevTarget } from "../lib/dev-guard.js";
 import { describeError } from "../lib/errors.js";
@@ -34,8 +37,13 @@ async function main(): Promise<void> {
     await pool.query(`TRUNCATE ${TABLES.join(", ")} RESTART IDENTITY`);
     // force: also removes jobs that are active right now. Stop workers before resetting.
     await queue.obliterate({ force: true });
+    // Circuit breakers and the fake providers' down switches live in Redis too; clear
+    // them so one run's breaker state never leaks into the next run's numbers.
+    const breakerKeys = PROVIDERS.flatMap((p) => [`relay:breaker:${p}`, `relay:breaker:${p}:probe`]);
+    for (const provider of PROVIDERS) await setProviderDown(connection, provider, false);
+    await connection.del(...breakerKeys);
 
-    logger.info("Dev reset finished", { rowsRemoved: before, queueJobsRemoved: jobsBefore });
+    logger.info("Dev reset finished", { rowsRemoved: before, queueJobsRemoved: jobsBefore, breakersReset: PROVIDERS });
   } finally {
     await queue.close();
     connection.disconnect();

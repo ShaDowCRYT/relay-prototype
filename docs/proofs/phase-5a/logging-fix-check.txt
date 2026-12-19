@@ -1,0 +1,6 @@
+=== Logging fix check: constant 600 req/s for 20 s (overload, so some clients time out and hang up) ===
+requests 7606 (285.6/s average), dropped (not sent on time) 4395
+errors 0.00%, checks passed 100.00%
+k6 requests sent: 7606
+API log lines for POST /v1/notifications: 7606  (completed: 7606, client_closed: 0)
+notifications saved in the database: 7606

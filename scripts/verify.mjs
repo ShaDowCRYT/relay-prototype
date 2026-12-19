@@ -13,6 +13,7 @@ const npmCommand = process.platform === "win32" ? "npm.cmd" : "npm";
 
 const settingsKeys = [
   "PORT",
+  "API_DB_POOL_SIZE",
   "DATABASE_URL",
   "REDIS_URL",
   "POSTGRES_USER",
@@ -28,6 +29,20 @@ const settingsKeys = [
   "FAKE_FAIL_RATE",
   "FAKE_TIMEOUT_RATE",
   "FAKE_LATENCY_MS",
+  "RETRY_MAX_ATTEMPTS",
+  "RETRY_BASE_MS",
+  "RETRY_MAX_DELAY_MS",
+  "RETRY_JITTER_RATIO",
+  "BREAKER_FAILURE_THRESHOLD",
+  "BREAKER_OPEN_MS",
+  "BREAKER_WAIT_JITTER_RATIO",
+  "BREAKER_MAX_DEFERRAL_MS",
+  "RECOVERY_STUCK_MS",
+  "RECOVERY_INTERVAL_MS",
+  "BREAKER_REDIS_TIMEOUT_MS",
+  "BREAKER_UNAVAILABLE_RETRY_MS",
+  "NODE_ENV",
+  "UNSAFE_NO_DEDUPE",
 ];
 
 const sensitiveKeyPattern =

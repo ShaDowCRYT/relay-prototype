@@ -1,0 +1,19 @@
+k6 accept-peak: PEAK_RPS=5800, run accept-only, 201 s
+requests 47797 (238.0/s average), dropped (not sent on time) 335837
+errors 60.71%, checks passed 39.29%
+latency p50 4010.6 ms p95 13042.5 ms p99 28772.0 ms max 37805.6 ms
+per band (target rate when sent): requests, p50 / p95 / p99
+  warmup        1498  11.8 ms / 23.9 ms / 58.3 ms
+  to500         2565  68.5 ms / 872.7 ms / 969.7 ms
+  500-1000      3956  4221.8 ms / 7754.6 ms / 8046.0 ms
+  1000-2000     7262  9336.3 ms / 9800.0 ms / 9864.5 ms
+  2000-3500     9445  9998.6 ms / 10419.3 ms / 10560.0 ms
+  3500-peak    11371  0.0 ms / 27623.7 ms / 36963.0 ms
+  hold          6959  0.0 ms / 0.0 ms / 0.0 ms
+  rampdown      4741  0.0 ms / 0.0 ms / 0.0 ms
+thresholds:
+  FAIL  http_req_failed rate<0.01
+  FAIL  dropped_iterations count<1
+  FAIL  http_req_duration p(95)<200
+  FAIL  checks rate>0.99
+time="2026-12-09T14:50:28+01:00" level=error msg="thresholds on metrics 'checks, dropped_iterations, http_req_duration, http_req_failed' have been crossed"

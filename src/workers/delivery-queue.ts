@@ -10,8 +10,13 @@ export const DELIVERY_JOB = "deliver-notification";
 export const deliveryJobSchema = z.object({ notificationId: z.uuid() }).strict();
 export type DeliveryJob = z.infer<typeof deliveryJobSchema>;
 
+export type PublishOptions = {
+  /** Defaults to the notification id. Pass a new one to force a fresh job (retry, recovery). */
+  jobId?: string;
+};
+
 export interface DeliveryPublisher {
-  publish(job: DeliveryJob): Promise<void>;
+  publish(job: DeliveryJob, options?: PublishOptions): Promise<void>;
 }
 
 // If Redis is down, fail this publish quickly instead of waiting forever,
@@ -29,6 +34,12 @@ export const JOB_RETENTION = {
   removeOnFail: { age: 7 * 24 * 60 * 60, count: 100_000 }, // 7 days, for inspection
 } as const;
 
+// If processing a job THROWS (the database or Redis is unreachable, not a provider
+// failure: those are handled inside the job), BullMQ tries the job again with growing
+// waits: 1 s, 2 s, 4 s ... about 17 minutes over 10 attempts. With BullMQ's default of
+// one attempt, a short database outage failed jobs for good.
+export const JOB_RETRY = { attempts: 10, backoff: { type: "exponential", delay: 1000 } } as const;
+
 export class BullMqDeliveryPublisher implements DeliveryPublisher {
   private readonly connection: Redis;
   private readonly queue: Queue;
@@ -40,12 +51,12 @@ export class BullMqDeliveryPublisher implements DeliveryPublisher {
     this.queue = new Queue(DELIVERY_QUEUE, { connection: this.connection });
   }
 
-  async publish(job: DeliveryJob): Promise<void> {
+  async publish(job: DeliveryJob, options: PublishOptions = {}): Promise<void> {
     const data = deliveryJobSchema.parse(job);
     // jobId = notification id: if the same notification is published twice (for example
     // after a crash), BullMQ ignores the second add while the first job is still kept.
     await withTimeout(
-      this.queue.add(DELIVERY_JOB, data, { jobId: data.notificationId, ...JOB_RETENTION }),
+      this.queue.add(DELIVERY_JOB, data, { jobId: options.jobId ?? data.notificationId, ...JOB_RETENTION, ...JOB_RETRY }),
       PUBLISH_TIMEOUT_MS,
       "Publishing delivery job",
     );

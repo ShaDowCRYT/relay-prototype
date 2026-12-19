@@ -10,7 +10,7 @@ Relay is a notification platform (Part 3, Option 1 of the graduation task). Many
 - The developer writes `DESIGN.md`, `LEARNING-LOG.md`, the diagrams, and the videos. Never write or edit those. You may write `docs/PROTOTYPE.md` and proof files.
 - The developer is a beginner. Explain in simple English. Explain any new term in one line.
 
-**Current phase: Phase 3a (delivery worker: Strategy, Adapter, dedupe claim; no retry yet). Phases 0-2 are done. Next: 3b (retry, circuit breaker, dead letters).**
+**Current phase: Phase 5b (failure drills and docs/PROTOTYPE.md). Phases 0-5a are done. The prototype is complete.**
 
 ## 2. Ports and names (hard rule)
 
@@ -74,9 +74,16 @@ Layer rules: routes never run SQL. Repositories are the only place SQL runs. Onl
 - `docker compose up -d` (start Postgres and Redis).
 - `npm run db:migrate` (apply new SQL migrations), `npm run db:seed` (demo client + 1,000 users; safe to re-run).
 - `npm run worker:outbox` (outbox relay: moves pending outbox rows onto the BullMQ queue).
-- `npm run worker:delivery` (delivery worker: chooses channels, claims each delivery, calls FakePush/FakeEmail; every call goes to `provider_calls`).
-- `npm run dev:reset` (LOCAL ONLY: empties notifications, outbox, deliveries, dead_letters, provider_calls and the queue; keeps the seed; refuses unless localhost:5441 and localhost:6391). Run it before each proof or load test.
+- `npm run worker:delivery` (delivery worker: chooses channels, claims each delivery, asks the provider's circuit breaker, calls FakePush/FakeEmail, retries with backoff, marks dead + dead letter after the last attempt; runs recovery at startup and every minute).
+- Deliveries end `sent` or `dead`. API: `GET /v1/dead-letters`, `POST /v1/dead-letters/:id/retry` (own client only). `/health` shows breaker state.
+- Drills: `tsx --env-file=.env scripts/proof-delivery.ts provider <fake-push|fake-email|all> <down|up>` switches a fake provider fully off/on. Only with `NODE_ENV=development` or `test` (missing = production = switch off).
+- Redis down: the API keeps accepting; workers cannot fetch jobs; the circuit breaker fails CLOSED (no provider call) for jobs in hand.
+- `npm run dev:reset` (LOCAL ONLY: empties notifications, outbox, deliveries, dead_letters, provider_calls, the queue, breakers and provider switches; keeps the seed; refuses unless localhost:5441 and localhost:6391). Run it before each proof or load test.
 - API auth: `Authorization: Bearer <RELAY_DEV_API_KEY>`. `POST /v1/notifications` needs an `Idempotency-Key` header.
+- `tsx --env-file=.env scripts/proof-no-duplicates.ts [--append]` (after `npm run dev:reset`, with no API/workers running): starts the whole system itself, sends 2,000 + 500 repeats, force-kills the relay and a worker, checks the database, writes `docs/proofs/phase-4-no-duplicates.txt`.
+- `... proof-no-duplicates.ts --negative-control` runs the same checks with `UNSAFE_NO_DEDUPE=true` (dev/test only): must report FAIL; writes `docs/proofs/phase-4-negative-control.txt`. Never set `UNSAFE_NO_DEDUPE` anywhere else.
+- Load test: `load-tests/README.md` (k6 `load-tests/accept-peak.js`, `scripts/load-sampler.ts`, `load-tests/sample-cpu.ps1`). `GET /health/pool` = API pool numbers without a DB call. `API_DB_POOL_SIZE` (default 10).
+- Failure drills: `tsx --env-file=.env scripts/drills.ts <a|b|c|d|e> [--append]` (after `npm run dev:reset`, no API/workers running). Overview of everything: `docs/PROTOTYPE.md`.
 - `node scripts/verify.mjs` runs everything once at the end of a task.
 
 ## 7. Output format (from docs/WORKFLOW.md)
